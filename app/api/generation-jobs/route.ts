@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 
 import { getGenerationJobScheduler } from "@/lib/generation-jobs/server";
+import { canSubmitComfyUIGeneration } from "@/lib/generation-jobs/preflight";
 import type {
   ComfyUIGenerationJobInput,
   LocalMiniDramaImageJobInput,
@@ -19,7 +20,9 @@ export async function GET(request: Request): Promise<Response> {
     return NextResponse.json({ error: "Forbidden" }, { status: 403 });
   }
   return NextResponse.json({
-    jobs: await getGenerationJobScheduler().list(),
+    jobs: (await getGenerationJobScheduler().list()).filter(
+      (job) => job.workflowId !== "scail2-v1",
+    ),
     scheduler: {
       gpuConcurrency: 1,
       coverage: "aistory_generation_jobs_only",
@@ -42,10 +45,25 @@ export async function POST(request: Request): Promise<Response> {
       );
     }
     if (body.provider === "comfyui") {
-      const status = await discoverComfyUIProviderStatus();
-      if (status.state !== "ready" || !status.modalities.image) {
+      const input = body.input as ComfyUIGenerationJobInput;
+      if (input.scail2 || input.workflowId === "scail2-v1") {
+        return NextResponse.json({ error: "Use the project-scoped SCAIL2 route." }, { status: 403 });
+      }
+      if (input.modality !== "image" && input.modality !== "video") {
         return NextResponse.json(
-          { error: "ComfyUI 图片引擎当前不可用。" },
+          { error: "Generation modality is invalid." },
+          { status: 400 },
+        );
+      }
+      const status = await discoverComfyUIProviderStatus();
+      if (!canSubmitComfyUIGeneration(status, input)) {
+        return NextResponse.json(
+          {
+            error:
+              input.modality === "video"
+                ? "ComfyUI 视频引擎当前不可用。"
+                : "ComfyUI 图片引擎当前不可用。",
+          },
           { status: 503 },
         );
       }

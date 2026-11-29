@@ -7,14 +7,43 @@ node_modules
 .turbo
 .claude
 .git
+.aistory-*
+.test-*
+runs
+qa
+deploy
+release-evidence
+deepseek-tasks
+Downloads
+docs
+experiments
+pitch
+content/*
+!content/case-studies.catalog.json
+!content/featured-stories.manifest.json
+vendor/localminidrama/**/data
+vendor/localminidrama/**/storage
+vendor/localminidrama/backend-node/configs/config.yaml
+vendor/localminidrama/**/configs/ai-configs*.json
+vendor/localminidrama/**/.env*
+vendor/localminidrama/**/*.db*
+vendor/localminidrama/**/*.sqlite*
+vendor/localminidrama/**/*.pem
+vendor/localminidrama/**/*.key
+*.pfx
+*.p12
+*.bak
+*.backup
+*.rar
+*.7z
+*.zip
 
 dist
 build
 out
 
-.env
-.env.local
-.env.*.local
+.env*
+!.env.example
 .dev.vars
 
 .DS_Store

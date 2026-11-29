@@ -17,12 +17,22 @@ import {
   validateComfyUIWorkflowRequest,
 } from "./validation";
 import {
-  getComfyUIWorkflowTemplate,
+  getComfyUIWorkflowTemplateVersion,
   listComfyUIWorkflowTemplates,
 } from "./registry";
+import type { ComfyUIWorkflowVersionSelection } from "./registry";
 import { requestComfyUI } from "./transport";
+import { buildScail2V1Workflow } from "./scail2";
+import { buildSeedVR2V1Workflow } from "./seedvr2";
 
 const DEFAULT_BASE_URL = "http://127.0.0.1:8188";
+
+export class ComfyUIWorkflowSelectionUnavailableError extends Error {
+  constructor() {
+    super("Pinned ComfyUI workflow selection is unavailable.");
+    this.name = "ComfyUIWorkflowSelectionUnavailableError";
+  }
+}
 
 function readWorkflowJson(value: string | undefined): ComfyUIWorkflowConfig | undefined {
   if (!value?.trim()) return undefined;
@@ -56,6 +66,37 @@ export function getComfyUIProviderConfig(): ComfyUIProviderConfig {
     },
     timeoutMs: Number(process.env.COMFYUI_TIMEOUT_MS) || 5_000,
   };
+}
+
+/** The verified SCAIL2 runtime is separately configured; never redirect other workflows. */
+export function getScail2ProviderConfig(): ComfyUIProviderConfig {
+  const raw = process.env.SCAIL2_COMFYUI_BASE_URL;
+  if (!raw) throw new Error("SCAIL2 runtime is not configured.");
+  const url = new URL(raw);
+  if (
+    url.protocol !== "http:" || url.hostname !== "127.0.0.1" ||
+    url.port !== "8189" || url.pathname !== "/" ||
+    url.search || url.hash || url.username || url.password
+  ) throw new Error("SCAIL2 runtime must be the exact loopback endpoint.");
+  return {
+    ...getComfyUIProviderConfig(),
+    enabled: process.env.SCAIL2_EXECUTION_ENABLED === "true",
+    baseUrl: url.origin,
+  };
+}
+
+/** Distinct isolated SeedVR2 runtime; restoration never targets the SCAIL generator. */
+export function getScail2RestorationConfig(): ComfyUIProviderConfig {
+  const raw = process.env.SCAIL2_RESTORATION_BASE_URL;
+  if (!raw) throw new Error("SeedVR2 runtime is not configured.");
+  const url = new URL(raw);
+  if (url.protocol !== "http:" || url.hostname !== "127.0.0.1" ||
+    url.port !== "8188" || url.pathname !== "/" || url.search || url.hash ||
+    url.username || url.password) {
+    throw new Error("SeedVR2 runtime must be the exact loopback endpoint.");
+  }
+  return { ...getComfyUIProviderConfig(),
+    enabled: process.env.SCAIL2_RESTORATION_ENABLED === "true", baseUrl: url.origin };
 }
 
 function statusBase(
@@ -268,7 +309,14 @@ async function queueWithConfig(
   fetcher: typeof fetch,
   registry?: { id: string; version: number },
 ): Promise<ComfyUIQueuedJob> {
-  const workflow = buildWorkflow(workflowConfig, request, config);
+  const workflow = request.scail2Restore
+    ? buildSeedVR2V1Workflow(workflowConfig.workflow, request.scail2Restore)
+    : request.scail2
+    ? buildScail2V1Workflow(workflowConfig.workflow, {
+        ...request.scail2,
+        prompt: request.prompt,
+      })
+    : buildWorkflow(workflowConfig, request, config);
   const fingerprint = requestFingerprint(
     request.modality,
     workflow,
@@ -347,19 +395,28 @@ export async function queueComfyUIWorkflow(
 }
 
 export async function queueRegisteredComfyUIWorkflow(
-  workflowId: string,
+  selection: ComfyUIWorkflowVersionSelection,
   request: ComfyUIWorkflowRequest,
   fetcher: typeof fetch = fetch,
-): Promise<ComfyUIQueuedJob> {
+): Promise<ComfyUIQueuedJob & { outputNodeIds: string[] }> {
   const requestValidation = validateComfyUIWorkflowRequest(request);
   if (!requestValidation.ok) {
     throw new Error(requestValidation.issues.map((item) => item.message).join(" "));
   }
-  const registered = await getComfyUIWorkflowTemplate(workflowId);
+  const registered = await getComfyUIWorkflowTemplateVersion(selection).catch(
+    () => undefined,
+  );
   if (!registered || registered.template.modality !== request.modality) {
-    throw new Error("ComfyUI workflow template is unavailable for this modality.");
+    throw new ComfyUIWorkflowSelectionUnavailableError();
   }
-  const base = getComfyUIProviderConfig();
+  if (request.scail2 && (selection.id !== "scail2-v1" || request.modality !== "video")) {
+    throw new ComfyUIWorkflowSelectionUnavailableError();
+  }
+  if (request.scail2Restore && (selection.id !== "seedvr2-v1" || request.modality !== "video" || request.scail2)) {
+    throw new ComfyUIWorkflowSelectionUnavailableError();
+  }
+  const base = request.scail2Restore ? getScail2RestorationConfig()
+    : request.scail2 ? getScail2ProviderConfig() : getComfyUIProviderConfig();
   const config: ComfyUIProviderConfig = {
     ...base,
     checkpoint: registered.version.checkpoint,
@@ -372,11 +429,15 @@ export async function queueRegisteredComfyUIWorkflow(
   if (!config.enabled || !configValidation.ok) {
     throw new Error("ComfyUI provider 未启用或注册 workflow 配置无效。");
   }
-  return queueWithConfig(
+  const queued = await queueWithConfig(
     request,
     config,
     registered.version.workflow,
     fetcher,
     { id: registered.template.id, version: registered.version.version },
   );
+  return {
+    ...queued,
+    outputNodeIds: [...registered.version.workflow.outputNodeIds],
+  };
 }

@@ -1,7 +1,9 @@
 export type CreatorStudioModuleId =
   | "aistory-script"
   | "local-generation"
+  | "park-comfy-production"
   | "case-review"
+  | "steam-video-plan"
   | "projects"
   | "production"
   | "characters"
@@ -10,6 +12,8 @@ export type CreatorStudioModuleId =
   | "canvas"
   | "tasks"
   | "media"
+  | "multimodal-understanding"
+  | "multimodal-generation"
   | "models";
 
 export type CreatorStudioModuleSource = "aistory" | "localminidrama";
@@ -44,11 +48,30 @@ export const CREATOR_STUDIO_MODULES: readonly CreatorStudioModuleDefinition[] = 
     requiresProject: false,
   },
   {
+    id: "park-comfy-production",
+    label: "Park Comfy 本地制作",
+    shortLabel: "本地制作",
+    description:
+      "显式 park-comfy 本地视频制作接缝；不是 Seedance，未配置视频执行时不发请求。",
+    icon: "fa-clapperboard",
+    source: "aistory",
+    requiresProject: false,
+  },
+  {
     id: "case-review",
     label: "案例审片",
     shortLabel: "审片",
     description: "审核案例候选图片与视频；审核结论不会自动发布到公开作品。",
     icon: "fa-film",
+    source: "aistory",
+    requiresProject: false,
+  },
+  {
+    id: "steam-video-plan",
+    label: "Steam 首发视频计划",
+    shortLabel: "视频计划",
+    description: "从权威公开剧情图派生只读生产批次，不提交模型、审核或发布。",
+    icon: "fa-list-ol",
     source: "aistory",
     requiresProject: false,
   },
@@ -125,12 +148,30 @@ export const CREATOR_STUDIO_MODULES: readonly CreatorStudioModuleDefinition[] = 
     requiresProject: false,
   },
   {
+    id: "multimodal-understanding",
+    label: "多模态理解",
+    shortLabel: "理解",
+    description: "分析文字、图片、视频和音频，提取信息并继续追问。",
+    icon: "fa-eye",
+    source: "aistory",
+    requiresProject: false,
+  },
+  {
+    id: "multimodal-generation",
+    label: "多模态生成",
+    shortLabel: "多模态",
+    description: "创作文字、图片、视频、配音和环境音效，预览并下载生成结果。",
+    icon: "fa-layer-group",
+    source: "aistory",
+    requiresProject: false,
+  },
+  {
     id: "models",
     label: "模型配置",
     shortLabel: "模型",
-    description: "配置本地生产模型；密钥由原系统安全边界管理。",
+    description: "管理 AIstory 本地 ComfyUI workflow 注册版本；不会运行模型。",
     icon: "fa-sliders",
-    source: "localminidrama",
+    source: "aistory",
     requiresProject: false,
   },
 ] as const;
@@ -165,12 +206,16 @@ export function resolveCreatorStudioModuleUrl(
   const definition = CREATOR_STUDIO_MODULES.find((item) => item.id === moduleId);
 
   if (moduleId === "media") return { url: `${base}/media-library`, needsProject: false };
-  if (moduleId === "models") return { url: `${base}/ai-config`, needsProject: false };
   if (moduleId === "projects") return { url: `${base}/`, needsProject: false };
   if (
     moduleId === "aistory-script"
     || moduleId === "local-generation"
+    || moduleId === "park-comfy-production"
     || moduleId === "case-review"
+    || moduleId === "steam-video-plan"
+    || moduleId === "multimodal-understanding"
+    || moduleId === "multimodal-generation"
+    || moduleId === "models"
   ) {
     return { url: "", needsProject: false };
   }

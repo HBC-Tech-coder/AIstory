@@ -1,8 +1,12 @@
 "use client";
 
 import { type ReactNode, useEffect, useState } from "react";
+import Link from "next/link";
 import type { BranchPrefetchDepth, ProviderProtocol } from "@infiplot/types";
-import type { ByokPersistence } from "@/lib/credentials/types";
+import type {
+  ByokPersistence,
+  CredentialCustodyMode,
+} from "@/lib/credentials/types";
 import { coercePublicPrefetchDepth } from "@/lib/credentials/publicSettings";
 import {
   DEFAULT_BRANCH_PREFETCH_DEPTH,
@@ -15,11 +19,23 @@ import {
   writeStoredModelConfig,
 } from "@/lib/clientModelConfig";
 import { diagnoseByokCapabilities } from "@/lib/credentials/byokDiagnostics";
+import type {
+  HostedCredentialFeatureStatus,
+  HostedCredentialSummary,
+} from "@/lib/credentials/hosted/types";
 import {
   clearStoredTtsConfig,
   readStoredTtsConfig,
   writeStoredTtsConfig,
 } from "@/lib/clientTtsConfig";
+import {
+  fetchLocalModelCapabilities,
+  readLocalModelSource,
+  writeLocalModelSource,
+  type LocalModelSource,
+  type LocalModelCapabilities,
+  type LocalModelRole,
+} from "@/lib/local-models/client";
 import {
   findTtsPreset,
   PAYG_PRESET_ID,
@@ -107,6 +123,7 @@ type UnifiedModelForm = {
 };
 
 type TabKey = "general" | "models";
+type CredentialCustody = Exclude<CredentialCustodyMode, "platform_managed">;
 
 export function SettingsModal({
   initialTab = "general",
@@ -140,6 +157,16 @@ export function SettingsModal({
   const [byokPersistence, setByokPersistence] = useState<ByokPersistence>(
     () => readByokPersistence(),
   );
+  const [credentialCustody, setCredentialCustody] =
+    useState<CredentialCustody>("device_byok");
+  const [hostedCapability, setHostedCapability] =
+    useState<"text" | "image" | "vision" | "video">("text");
+  const [hostedFeature, setHostedFeature] =
+    useState<HostedCredentialFeatureStatus | null>(null);
+  const [hostedCredentials, setHostedCredentials] =
+    useState<HostedCredentialSummary[]>([]);
+  const [hostedBusy, setHostedBusy] = useState(false);
+  const [hostedError, setHostedError] = useState("");
   const initialLooksUnified =
     !!initial &&
     initial.textBaseUrl === initial.imageBaseUrl &&
@@ -212,6 +239,12 @@ export function SettingsModal({
   const [ttsApiKey, setTtsApiKey] = useState<string>(initialTts?.apiKey ?? "");
   const [showTtsKey, setShowTtsKey] = useState(false);
 
+  // Read-only shared local-model status. Never writes storage and never
+  // exposes a key: the backend only reports enabled roles + model names.
+  const [modelSource, setModelSource] = useState<LocalModelSource>(readLocalModelSource);
+  const [sharedLocalModels, setSharedLocalModels] =
+    useState<LocalModelCapabilities | null>(null);
+
   const expectedPrefix = keyType === "payg" ? "sk-" : "tp-";
   const prefixMismatch =
     ttsApiKey.trim().length > 0 && !ttsApiKey.trim().startsWith(expectedPrefix);
@@ -222,6 +255,51 @@ export function SettingsModal({
     const id = requestAnimationFrame(() => setShown(true));
     return () => cancelAnimationFrame(id);
   }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetchLocalModelCapabilities()
+      .then((capabilities) => {
+        if (!cancelled) setSharedLocalModels(capabilities);
+      })
+      .catch(() => {
+        if (!cancelled) setSharedLocalModels(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const refreshHostedCredentials = async () => {
+    setHostedBusy(true);
+    setHostedError("");
+    try {
+      const response = await fetch("/api/credentials/hosted", {
+        method: "GET",
+        credentials: "same-origin",
+        cache: "no-store",
+      });
+      const payload = await response.json() as {
+        feature?: HostedCredentialFeatureStatus;
+        credentials?: HostedCredentialSummary[];
+        error?: string;
+      };
+      if (!response.ok) throw new Error(payload.error || t("settings.models.hostedUnavailable"));
+      setHostedFeature(payload.feature ?? null);
+      setHostedCredentials(Array.isArray(payload.credentials) ? payload.credentials : []);
+    } catch (error) {
+      setHostedFeature(null);
+      setHostedCredentials([]);
+      setHostedError(error instanceof Error ? error.message : t("settings.models.hostedUnavailable"));
+    } finally {
+      setHostedBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (activeTab !== "models" || credentialCustody !== "hosted_byok") return;
+    void refreshHostedCredentials();
+  }, [activeTab, credentialCustody]);
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
@@ -273,6 +351,7 @@ export function SettingsModal({
   };
 
   const saveModels = () => {
+    if (credentialCustody === "hosted_byok") return;
     const text = groups.find((g) => g.key === "text");
     const image = groups.find((g) => g.key === "image");
     const vision = groups.find((g) => g.key === "vision");
@@ -328,6 +407,86 @@ export function SettingsModal({
       writeStoredTtsConfig({ presetId, apiKey: key }, byokPersistence);
     } else {
       clearStoredTtsConfig();
+    }
+  };
+
+  const saveHostedCapability = async () => {
+    setHostedError("");
+    if (!hostedFeature?.writable) {
+      setHostedError(t("settings.models.hostedUnavailable"));
+      return;
+    }
+    const group = groups.find((item) => item.key === hostedCapability);
+    const draft = modelMode === "unified"
+      ? {
+          baseUrl: unified.baseUrl,
+          apiKey: unified.apiKey,
+          provider: unified.provider,
+          model: unified[`${hostedCapability}Model`],
+        }
+      : {
+          baseUrl: group?.baseUrl ?? "",
+          apiKey: group?.apiKey ?? "",
+          provider: group?.provider ?? "",
+          model: group?.model ?? "",
+        };
+    if (!draft.baseUrl.trim() || !draft.apiKey.trim() || !draft.provider || !draft.model.trim()) {
+      setHostedError(t("settings.models.hostedFieldsMissing"));
+      return;
+    }
+    setHostedBusy(true);
+    try {
+      const response = await fetch("/api/credentials/hosted", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider: draft.provider,
+          capabilities: [hostedCapability],
+          defaultFor: [hostedCapability],
+          baseUrl: draft.baseUrl,
+          apiKey: draft.apiKey,
+          model: draft.model,
+          idempotencyKey: `hosted-save-${crypto.randomUUID()}`,
+          reason: "user opted into encrypted cross-device credential storage",
+        }),
+      });
+      const payload = await response.json() as { error?: string };
+      if (!response.ok) throw new Error(payload.error || t("settings.models.hostedUnavailable"));
+      if (modelMode === "unified") {
+        setUnified((value) => ({ ...value, apiKey: "" }));
+      } else {
+        updateGroup(hostedCapability, "apiKey", "");
+      }
+      await refreshHostedCredentials();
+    } catch (error) {
+      setHostedError(error instanceof Error ? error.message : t("settings.models.hostedUnavailable"));
+    } finally {
+      setHostedBusy(false);
+    }
+  };
+
+  const deleteHostedProfile = async (credentialId: string) => {
+    setHostedBusy(true);
+    setHostedError("");
+    try {
+      const response = await fetch("/api/credentials/hosted", {
+        method: "DELETE",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          credentialId,
+          idempotencyKey: `hosted-delete-${crypto.randomUUID()}`,
+          reason: "user removed the hosted credential profile",
+        }),
+      });
+      const payload = await response.json() as { error?: string };
+      if (!response.ok) throw new Error(payload.error || t("settings.models.hostedUnavailable"));
+      await refreshHostedCredentials();
+    } catch (error) {
+      setHostedError(error instanceof Error ? error.message : t("settings.models.hostedUnavailable"));
+    } finally {
+      setHostedBusy(false);
     }
   };
 
@@ -416,7 +575,8 @@ export function SettingsModal({
   // ── Global save / clear ──
   const save = () => {
     saveGeneral();
-    saveModels();
+    writeLocalModelSource(modelSource);
+    if (!usingShared) saveModels();
 
     const ttsConfigured = ttsApiKey.trim().length > 0;
     onSaved({
@@ -431,6 +591,7 @@ export function SettingsModal({
   const clearAll = () => {
     clearGeneral();
     clearModels();
+    writeLocalModelSource("auto");
     onSaved({
       playerName: "",
       visionClickEnabled: true,
@@ -456,6 +617,21 @@ export function SettingsModal({
           ? t("settings.models.visionModel")
           : t("settings.models.videoModel");
 
+  const sharedRoleLabels: Record<LocalModelRole, string> = {
+    text: "文字 / text",
+    image: "图片 / image",
+    vision: "识图 / vision",
+    speech: "语音 / speech",
+  };
+  const sharedRoles = sharedLocalModels?.enabled
+    ? (Object.keys(sharedRoleLabels) as LocalModelRole[]).filter(
+        (role) => Boolean(sharedLocalModels.roles[role]),
+      )
+    : [];
+  const personalModelOverride = modelSource === "personal" || (modelSource === "auto" && Boolean(initial));
+  const usingShared = !personalModelOverride && (modelSource === "shared" || !!sharedLocalModels?.enabled);
+  const sharedCoreReady = !!sharedLocalModels?.roles.text && !!sharedLocalModels?.roles.image;
+
   return (
     <div
       onMouseDown={close}
@@ -480,7 +656,7 @@ export function SettingsModal({
               {t("settings.title")}
             </span>
             <span className="text-[11px] text-clay-500 mt-1 tracking-wide">
-              {t("settings.subtitle")}
+              {usingShared ? "共享 API 由工作台管理；使用方式与游玩偏好保存在此浏览器" : t("settings.subtitle")}
             </span>
           </div>
           <button
@@ -640,16 +816,149 @@ export function SettingsModal({
               <div className="px-6 md:px-8 py-4 space-y-3">
                 <div className="rounded-sm border border-ember-500/25 bg-ember-500/5 p-3">
                   <p className="text-sm font-medium text-clay-900">
-                    {t("settings.models.byokTitle")}
+                    {usingShared ? "工作台共享 API" : t("settings.models.byokTitle")}
                   </p>
                   <p className="mt-1 text-[11px] leading-relaxed text-clay-500">
-                    {t("settings.models.costResponsibility")}
+                    {usingShared ? "费用计入工作台配置的服务商账户，不扣平台积分。" : t("settings.models.costResponsibility")}
                   </p>
                   <p className="mt-2 text-[11px] leading-relaxed text-clay-400">
                     {t("settings.models.callEstimate")}
                   </p>
                 </div>
-                <div className="grid grid-cols-2 gap-2">
+                <div
+                  data-shared-local-models={
+                    personalModelOverride
+                      ? "personal-override"
+                      : sharedLocalModels?.enabled
+                        ? "shared-enabled"
+                        : "shared-unavailable"
+                  }
+                  className="rounded-sm border border-clay-900/10 bg-cream-100/55 p-3"
+                >
+                  <div className="flex items-center justify-between gap-3">
+                    <p className="text-xs font-semibold text-clay-800">
+                      首页模型配置来源
+                    </p>
+                    <span className="text-[10px] uppercase tracking-wide text-clay-400">
+                      {personalModelOverride
+                        ? "个人配置"
+                        : sharedLocalModels?.enabled
+                          ? "共享配置"
+                          : "暂不可用"}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-[11px] leading-relaxed text-clay-500">
+                    {personalModelOverride
+                      ? "当前使用此浏览器的个人配置；可切换为共享配置。"
+                      : sharedLocalModels?.enabled
+                        ? "使用此工作台服务器配置的模型，局域网用户无需重复填写密钥。"
+                        : "共享模型暂不可用，请检查工作台的 AI 配置。"}
+                  </p>
+                  <label className="mt-2 block text-xs text-clay-700">
+                    使用方式
+                    <select aria-label="模型配置来源" className="mt-1 w-full border border-clay-900/15 bg-white p-2" value={modelSource} onChange={(event) => setModelSource(event.target.value as LocalModelSource)}>
+                      <option value="auto">自动：已有个人配置优先，否则使用共享配置</option>
+                      <option value="shared">使用工作台共享配置</option>
+                      <option value="personal">使用个人配置</option>
+                    </select>
+                  </label>
+                  {sharedLocalModels?.enabled ? (
+                    <div className={personalModelOverride ? "mt-2 opacity-60" : "mt-2"}>
+                      {sharedRoles.length > 0 ? (
+                        <div className="space-y-1">
+                          {sharedRoles.map((role) => (
+                            <div
+                              key={role}
+                              className="flex items-center justify-between gap-3 text-[10px] leading-4"
+                            >
+                              <span className="text-clay-400">
+                                {sharedRoleLabels[role]}
+                              </span>
+                              <span
+                                className="truncate text-right font-mono text-clay-700"
+                                title={sharedLocalModels.roles[role]?.model}
+                              >
+                                {sharedLocalModels.roles[role]?.model}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <p className="text-[10px] leading-4 text-clay-400">
+                          尚无可用模型
+                        </p>
+                      )}
+                      <Link
+                        href="/studio"
+                        className="mt-2 inline-flex items-center gap-1.5 text-[11px] text-ember-500 hover:text-ember-400 transition-colors"
+                      >
+                        <i className="fa-solid fa-arrow-up-right-from-square text-[10px]" />
+                        打开工作台 AI 配置
+                      </Link>
+                    </div>
+                  ) : null}
+                  <p className="mt-2 text-[10px] leading-4 text-clay-400">
+                    共享密钥保留在服务器；切换来源不会删除个人配置。
+                  </p>
+                </div>
+                {usingShared ? (
+                  <section aria-label="共享能力就绪状态" className="rounded-sm border border-clay-900/10 bg-cream-100/55 p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h3 className="text-sm font-semibold text-clay-800">互动游戏能力</h3>
+                      <span className={sharedCoreReady ? "text-xs text-emerald-700" : "text-xs text-amber-800"}>
+                        {sharedCoreReady ? "文字与图片已配置，可以开始剧情" : "共享文字或图片暂不可用，请检查工作台配置"}
+                      </span>
+                    </div>
+                    <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      {([
+                        ["text", "剧情生成", "开场、续写、选项与角色起名"],
+                        ["image", "画面生成", "角色立绘、场景与画面重绘"],
+                        ["vision", "图像理解", "图片开局、风格识别与画面提问"],
+                        ["speech", "角色配音", "按角色声线生成对白音频"],
+                      ] as const).map(([role, label, description]) => (
+                        <div key={role} className="border border-clay-900/10 bg-cream-50 p-3">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-sm text-clay-800">{label}</span>
+                            <span className={sharedLocalModels?.roles[role] ? "text-xs text-emerald-700" : "text-xs text-amber-800"}>
+                              {sharedLocalModels?.roles[role] ? "已接入" : "暂不可用"}
+                            </span>
+                          </div>
+                          <p className="mt-1 text-xs text-clay-500">{description}</p>
+                        </div>
+                      ))}
+                    </div>
+                    <p className="mt-3 text-xs leading-relaxed text-clay-500">保存后使用以上能力，无需填写个人 Key，也无需开启跨设备托管。已有视频仍可播放；实时视频生成尚未接入首页互动游戏。</p>
+                    <p className="mt-1 text-[11px] text-clay-400">此处显示服务器配置状态，实际调用仍受服务商权限、余额和网络状态影响。</p>
+                  </section>
+                ) : (<>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {(["device_byok", "hosted_byok"] as CredentialCustody[]).map((value) => (
+                    <button
+                      key={value}
+                      type="button"
+                      onClick={() => setCredentialCustody(value)}
+                      className={`rounded-sm border px-3 py-2.5 text-left text-xs ${
+                        credentialCustody === value
+                          ? "border-ember-500 bg-ember-500/5 text-clay-900"
+                          : "border-clay-900/12 text-clay-500"
+                      }`}
+                    >
+                      <span className="block font-medium">
+                        {t(value === "device_byok"
+                          ? "settings.models.custodyDevice"
+                          : "settings.models.custodyHosted")}
+                      </span>
+                      <span className="mt-1 block text-[10px] leading-4 text-clay-400">
+                        {t(value === "device_byok"
+                          ? "settings.models.custodyDeviceHint"
+                          : "settings.models.custodyHostedHint")}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+                {credentialCustody === "device_byok" ? (
+                  <>
+                    <div className="grid grid-cols-2 gap-2">
                   {(["session", "local"] as ByokPersistence[]).map((value) => (
                     <button
                       key={value}
@@ -664,20 +973,96 @@ export function SettingsModal({
                       {t(`settings.models.persistence${value === "session" ? "Session" : "Local"}`)}
                     </button>
                   ))}
-                </div>
-                {byokPersistence === "local" ? (
+                    </div>
+                    {byokPersistence === "local" ? (
                   <p className="text-[11px] leading-relaxed text-amber-800">
                     {t("settings.models.sharedComputerRisk")}
                   </p>
-                ) : null}
+                    ) : null}
+                  </>
+                ) : (
+                  <div className="rounded-sm border border-clay-900/10 bg-cream-100/55 p-3">
+                    <p className="text-xs font-semibold text-clay-800">
+                      {t("settings.models.hostedDisclosureTitle")}
+                    </p>
+                    <p className="mt-1 text-[11px] leading-relaxed text-clay-500">
+                      {t("settings.models.hostedDisclosure")}
+                    </p>
+                    <p className="mt-2 text-[10px] leading-relaxed text-clay-400">
+                      {hostedFeature?.enabled
+                        ? t("settings.models.hostedReady")
+                        : t("settings.models.hostedUnavailable")}
+                    </p>
+                    {hostedError ? (
+                      <p role="alert" className="mt-2 text-[11px] leading-relaxed text-red-700">
+                        {hostedError}
+                      </p>
+                    ) : null}
+                    <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center">
+                      <select
+                        value={hostedCapability}
+                        onChange={(event) => setHostedCapability(
+                          event.target.value as typeof hostedCapability,
+                        )}
+                        className="h-9 min-w-0 flex-1 rounded-sm border border-clay-900/15 bg-cream-50 px-3 text-xs text-clay-900"
+                      >
+                        {(["text", "image", "vision", "video"] as const).map((capability) => (
+                          <option key={capability} value={capability}>
+                            {t(`settings.models.capability.${capability}`)}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        disabled={hostedBusy || !hostedFeature?.writable}
+                        onClick={() => void saveHostedCapability()}
+                        className="h-9 rounded-sm bg-clay-900 px-4 text-xs text-cream-50 disabled:cursor-not-allowed disabled:opacity-45"
+                      >
+                        {hostedBusy
+                          ? t("settings.models.hostedWorking")
+                          : t("settings.models.hostedSave")}
+                      </button>
+                    </div>
+                    <p className="mt-2 text-[10px] leading-4 text-clay-400">
+                      {t("settings.models.hostedTtsPending")}
+                    </p>
+                    {hostedCredentials.length > 0 ? (
+                      <div className="mt-3 space-y-2">
+                        {hostedCredentials.map((credential) => (
+                          <div
+                            key={credential.id}
+                            className="flex min-w-0 items-center justify-between gap-3 border border-clay-900/8 bg-cream-50 px-3 py-2"
+                          >
+                            <div className="min-w-0">
+                              <p className="truncate text-xs text-clay-800">
+                                {credential.maskedLabel}
+                              </p>
+                              <p className="text-[10px] text-clay-400">
+                                {credential.capabilities.join(" / ")}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={hostedBusy}
+                              onClick={() => void deleteHostedProfile(credential.id)}
+                              className="shrink-0 text-[11px] text-red-700 disabled:opacity-45"
+                            >
+                              {t("settings.models.hostedDelete")}
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
+                )}
                 <p className="text-[11px] leading-relaxed text-clay-400">
                   <i className="fa-solid fa-shield-halved mr-1.5" />
-                  {t("settings.models.corsNotice")}
+                  {usingShared ? "以下为可选的个人配置。切换到个人配置后才会使用。" : t("settings.models.corsNotice")}
                 </p>
                 <div className="rounded-sm border border-clay-900/10 bg-cream-100/55 p-3">
                   <div className="flex items-center justify-between gap-3">
                     <p className="text-xs font-semibold text-clay-800">
-                      {t("settings.models.capabilitySummary")}
+                      {usingShared ? "个人配置检查（当前未使用）" : t("settings.models.capabilitySummary")}
                     </p>
                     <span
                       className={`text-[11px] ${
@@ -733,8 +1118,10 @@ export function SettingsModal({
                     {t("settings.models.diagnosticNoCall")}
                   </p>
                 </div>
+                </>)}
               </div>
 
+              {!usingShared && (<>
               <div className="border-t border-clay-900/8 mx-6 md:mx-8" />
 
               <div className="flex flex-col gap-3 px-6 md:px-8 py-5">
@@ -1138,6 +1525,7 @@ export function SettingsModal({
                   </a>
                 </div>
               </div>
+              </>)}
             </>
           )}
         </div>

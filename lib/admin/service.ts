@@ -1,12 +1,29 @@
 import "server-only";
 
 import { randomUUID } from "node:crypto";
+import { cookies } from "next/headers";
 import type { AdminRepository } from "./repositories";
+import type { AtomicAdminMutation } from "./repositories";
 import {
   getLocalAdminRepository,
   LocalAdminRepository,
 } from "./localRepository";
 import { createSupabaseAdminRepository } from "./supabaseRepository";
+import {
+  INDEPENDENT_ADMIN_PRINCIPAL_PRODUCTION_COOKIE,
+  resolveIndependentAdminPrincipalAuthorizedContext,
+} from "./independentPrincipalServer";
+import { assertProductionDatabaseGateReady } from "@/lib/production/databaseGate";
+import {
+  assertFixedBetaPricingPolicy,
+  FixedBetaPricingContractError,
+  requiresFixedBetaPricingValidation,
+} from "@/lib/billing/fixedBetaPricing";
+import {
+  assertCostBetaPricingPolicy,
+  COST_BETA_PRICING_MODE,
+} from "@/lib/billing/costBetaPricing";
+import { inspectCostBetaPolicyCandidate } from "@/lib/billing/reconciliation";
 import type {
   AdminActor,
   AdminAuditLog,
@@ -55,8 +72,7 @@ function safeSummary(
   );
 }
 
-async function audit(
-  repository: AdminRepository,
+function buildAuditLog(
   actor: AdminActor,
   input: {
     action: string;
@@ -67,8 +83,8 @@ async function audit(
     reason?: string;
     requestId: string;
   },
-): Promise<void> {
-  const log: AdminAuditLog = {
+): AdminAuditLog {
+  return {
     id: randomUUID(),
     tenantId: TENANT,
     actorId: actor.userId,
@@ -86,19 +102,89 @@ async function audit(
     requestId: input.requestId,
     createdAt: now(),
   };
+}
+
+async function persistAdminMutation(
+  repository: AdminRepository,
+  actor: AdminActor,
+  mutation: AtomicAdminMutation,
+  auditInput: Parameters<typeof buildAuditLog>[1],
+  localWrite: () => Promise<void>,
+): Promise<void> {
+  const log = buildAuditLog(actor, auditInput);
+  if (repository.source === "supabase") {
+    await repository.applyAdminMutationAtomically(mutation, log);
+    return;
+  }
+  await localWrite();
   await repository.appendAudit(log);
 }
 
 let repositorySingleton: AdminRepository | undefined;
 
 export function getAdminRepository(): AdminRepository {
-  if (repositorySingleton) return repositorySingleton;
-  if (process.env.AISTORY_ADMIN_REPOSITORY === "supabase") {
+  const useSupabase = process.env.AISTORY_ADMIN_REPOSITORY === "supabase";
+  if (
+    repositorySingleton
+    && repositorySingleton.source
+      === (useSupabase ? "supabase" : "local_development")
+  ) return repositorySingleton;
+  if (useSupabase) {
     repositorySingleton = createSupabaseAdminRepository();
   } else {
     repositorySingleton = getLocalAdminRepository();
   }
   return repositorySingleton;
+}
+
+export async function getAdminRepositoryForActor(
+  actor: AdminActor,
+  options?: {
+    localRepository?: AdminRepository;
+    productionRepository?: AdminRepository;
+    assertProductionReady?: () => Promise<void>;
+  },
+): Promise<AdminRepository> {
+  if (actor.mode === "local") {
+    const repository =
+      options?.localRepository ?? getLocalAdminRepository();
+    if (repository.source !== "local_development") {
+      throw new Error("Local administrator repository mismatch.");
+    }
+    return repository;
+  }
+
+  if (actor.mode === "independent") {
+    const token = (await cookies()).get(
+      INDEPENDENT_ADMIN_PRINCIPAL_PRODUCTION_COOKIE,
+    )?.value;
+    const context = await resolveIndependentAdminPrincipalAuthorizedContext(
+      token,
+    );
+    if (!context || context.actor.mode !== "independent") {
+      throw new Error("Independent administrator session is unavailable.");
+    }
+    return createSupabaseAdminRepository(
+      actor,
+      {
+        kind: "independent",
+        databaseContext: context.databaseContext,
+        principalRepository: context.repository,
+      },
+      context.client,
+    );
+  }
+
+  await (
+    options?.assertProductionReady
+    ?? (() => assertProductionDatabaseGateReady("identity"))
+  )();
+  const repository =
+    options?.productionRepository ?? createSupabaseAdminRepository(actor);
+  if (repository.source !== "supabase") {
+    throw new Error("Production administrator repository mismatch.");
+  }
+  return repository;
 }
 
 export async function buildAdminSnapshot(
@@ -184,6 +270,11 @@ export async function createUserWithInitialGrant(
     tags?: string[];
   },
 ): Promise<UserProjection> {
+  if (repository.source === "supabase") {
+    throw new Error(
+      "Production registration must use the transactional identity RPC.",
+    );
+  }
   const existing = await repository.getUser(input.userId);
   const createdAt = input.createdAt || now();
   const user: UserProjection = existing || {
@@ -251,55 +342,19 @@ export async function adjustCredits(
   }
   const user = await repository.getUser(input.userId);
   if (!user) throw new Error("用户不存在");
-  let account = await repository.getAccount(input.userId, user.tenantId);
-  if (!account) {
-    account = {
-      id: randomUUID(),
-      tenantId: user.tenantId,
-      userId: user.userId,
-      currency: "credit",
-      createdAt: now(),
-    };
-    await repository.createAccount(account);
-  }
-  const ledgerBefore = await repository.listLedger(input.userId);
-  const existing = ledgerBefore.find(
-    (entry) => entry.tenantId === user.tenantId
-      && entry.idempotencyKey === input.idempotencyKey,
-  );
-  if (existing) return existing;
-  const balanceBefore = ledgerBefore
-    .filter((entry) => entry.tenantId === user.tenantId)
-    .reduce((sum, entry) => sum + entry.amount, 0);
-  const proposedEntryId = randomUUID();
-  const entry = await repository.appendLedger({
-    id: proposedEntryId,
-    accountId: account.id,
+  const result = await repository.adjustCreditsAtomically({
+    actor,
     tenantId: user.tenantId,
     userId: user.userId,
-    kind: "manual_adjustment",
     amount: input.amount,
     reason: input.reason.trim(),
     idempotencyKey: input.idempotencyKey,
-    actorId: actor.userId,
+    requestId: input.requestId,
+    entryId: randomUUID(),
+    auditId: randomUUID(),
     createdAt: now(),
   });
-  if (entry.id !== proposedEntryId) return entry;
-  await audit(repository, actor, {
-    action: "credit.manual_adjustment",
-    targetType: "credit_account",
-    targetId: account.id,
-    beforeSummary: { userId: user.userId, balance: balanceBefore },
-    afterSummary: {
-      userId: user.userId,
-      amount: entry.amount,
-      entryId: entry.id,
-      balance: balanceBefore + entry.amount,
-    },
-    reason: input.reason,
-    requestId: input.requestId,
-  });
-  return entry;
+  return result.entry;
 }
 
 export async function saveBillingPolicy(
@@ -310,7 +365,52 @@ export async function saveBillingPolicy(
   requestId: string,
 ): Promise<BillingPolicy> {
   assertActorRole(actor, ["super_admin", "finance"]);
-  if (!/^[A-Za-z0-9._-]{3,80}$/.test(input.version)) {
+  // Classify without executing accessors/proxies. A v2 claim is validated as a
+  // whole candidate; partial/malformed v2 content fails closed. Legacy
+  // provider-cost and fixed-beta v1 paths are unchanged.
+  const costBetaInspection = inspectCostBetaPolicyCandidate(input);
+  let fixedCandidate = false;
+  let costBetaCandidate = false;
+  let validatedCostBetaPolicy: BillingPolicy | undefined;
+  if (costBetaInspection.mode === "cost_beta_credit_v2") {
+    costBetaCandidate = true;
+    validatedCostBetaPolicy = costBetaInspection.policy;
+    try {
+      assertCostBetaPricingPolicy(validatedCostBetaPolicy);
+    } catch {
+      throw new Error("成本 β 定价合同无效");
+    }
+  } else if (costBetaInspection.mode === "invalid") {
+    throw new Error("成本 β 定价合同无效");
+  } else {
+    try {
+      fixedCandidate = requiresFixedBetaPricingValidation(input);
+      if (fixedCandidate) assertFixedBetaPricingPolicy(input);
+    } catch (error) {
+      if (error instanceof FixedBetaPricingContractError) {
+        throw new Error("固定测试定价合同无效");
+      }
+      throw error;
+    }
+  }
+  const installationBlocked =
+    process.env.AISTORY_PLATFORM_BILLING_ENABLED === "true"
+    || process.env.AISTORY_PLATFORM_MANAGED_ENABLED === "true";
+  if ((fixedCandidate || costBetaCandidate) && installationBlocked) {
+    throw new Error(
+      costBetaCandidate
+        ? "成本 β 测试定价只能在平台计费开关关闭时写入"
+        : "固定测试定价只能在平台计费开关关闭时写入",
+    );
+  }
+  // The validated v2 version pins a phase plus a 64-hex fingerprint, so it is
+  // legitimately longer than the legacy 80-character bound. Its exact content
+  // was already asserted above; only widen the length here.
+  if (
+    !(costBetaCandidate
+      ? /^[A-Za-z0-9._-]{3,160}$/.test(input.version)
+      : /^[A-Za-z0-9._-]{3,80}$/.test(input.version))
+  ) {
     throw new Error("定价版本格式无效");
   }
   if (
@@ -332,23 +432,44 @@ export async function saveBillingPolicy(
     || input.creditUnitsPerProviderMinor > 1_000_000
   ) throw new Error("积分换算单位无效");
   if (reason.trim().length < 3) throw new Error("必须填写定价变更原因");
+  if (!Array.isArray(input.entries)) throw new Error("模型价目表条目无效");
+  const allowsVersionedEntries = fixedCandidate || costBetaCandidate;
+  const operations = new Set<string>();
   for (const entry of input.entries) {
     if (
       !entry.operation.trim()
       || !entry.provider.trim()
       || !entry.model.trim()
       || !Number.isSafeInteger(entry.providerCostMinor)
-      || entry.providerCostMinor < (entry.enabled ? 1 : 0)
+      || (costBetaCandidate
+        ? entry.providerCostMinor < 0
+        : entry.providerCostMinor < (entry.enabled ? 1 : 0))
+      || operations.has(entry.operation)
+      || (
+        !allowsVersionedEntries
+        && entry.pricingMode !== undefined
+        && entry.pricingMode !== "provider_cost_v1"
+      )
+      || (!allowsVersionedEntries && entry.fixedCredits !== undefined)
     ) throw new Error("模型价目表条目无效");
+    operations.add(entry.operation);
   }
   const before = await repository.getBillingPolicy();
   const policy: BillingPolicy = {
-    ...input,
+    ...(validatedCostBetaPolicy ?? input),
     updatedAt: now(),
     updatedBy: actor.userId,
   };
-  await repository.saveBillingPolicy(policy);
-  await audit(repository, actor, {
+  // The production atomic RPC requires every mutation payload to carry the
+  // same server-owned tenant as the audit envelope. Add it only to the wire
+  // envelope, after the policy spread, so an input-supplied tenant can never
+  // override it. The DTO, fingerprint, returned policy, and local write stay
+  // tenant-free.
+  const mutationPayload = { ...policy, tenantId: TENANT };
+  await persistAdminMutation(repository, actor, {
+    kind: "billing_policy.save",
+    payload: mutationPayload,
+  }, {
     action: "billing.policy_save",
     targetType: "billing_policy",
     targetId: policy.version,
@@ -363,9 +484,17 @@ export async function saveBillingPolicy(
       markupBasisPoints: policy.markupBasisPoints,
       initialGrantCredits: policy.initialGrantCredits,
       entries: policy.entries.length,
+      fixedEntries: policy.entries.filter(
+        (entry) => entry.pricingMode === "fixed_beta_credit_v1",
+      ).length,
+      costBetaEntries: policy.entries.filter(
+        (entry) => entry.pricingMode === COST_BETA_PRICING_MODE,
+      ).length,
     },
     reason,
     requestId,
+  }, async () => {
+    await repository.saveBillingPolicy(policy);
   });
   return policy;
 }
@@ -395,8 +524,10 @@ export async function updateUserStatus(
     status: input.status,
     tags: [...new Set(input.tags.map((tag) => tag.trim()).filter(Boolean))].slice(0, 20),
   };
-  await repository.saveUser(after);
-  await audit(repository, actor, {
+  await persistAdminMutation(repository, actor, {
+    kind: "user.save",
+    payload: after,
+  }, {
     action: "user.status_update",
     targetType: "profile",
     targetId: input.userId,
@@ -404,6 +535,8 @@ export async function updateUserStatus(
     afterSummary: { status: after.status, tags: after.tags },
     reason: input.reason,
     requestId: input.requestId,
+  }, async () => {
+    await repository.saveUser(after);
   });
   return after;
 }
@@ -432,8 +565,10 @@ export async function addAdminRole(
     createdAt: now(),
     createdBy: actor.userId,
   };
-  await repository.addRole(role);
-  await audit(repository, actor, {
+  await persistAdminMutation(repository, actor, {
+    kind: "role.add",
+    payload: role,
+  }, {
     action: "admin.role_add",
     targetType: "user_role",
     targetId: `${role.userId}:${role.tenantId}:${role.role}`,
@@ -444,6 +579,8 @@ export async function addAdminRole(
     },
     reason: input.reason,
     requestId: input.requestId,
+  }, async () => {
+    await repository.addRole(role);
   });
   return role;
 }
@@ -488,8 +625,10 @@ export async function saveBrandingDraft(
     createdAt: now(),
     createdBy: actor.userId,
   };
-  await repository.saveSettingsVersion(version);
-  await audit(repository, actor, {
+  await persistAdminMutation(repository, actor, {
+    kind: "settings.save",
+    payload: version,
+  }, {
     action: "platform.branding_preview",
     targetType: "platform_settings_version",
     targetId: version.id,
@@ -499,6 +638,8 @@ export async function saveBrandingDraft(
       defaultInitialCredits: version.branding.defaultInitialCredits,
     },
     requestId,
+  }, async () => {
+    await repository.saveSettingsVersion(version);
   });
   return version;
 }
@@ -520,8 +661,10 @@ export async function publishBrandingVersion(
     status: "published",
     publishedAt: now(),
   };
-  await repository.saveSettingsVersion(published);
-  await audit(repository, actor, {
+  await persistAdminMutation(repository, actor, {
+    kind: "settings.save",
+    payload: published,
+  }, {
     action: "platform.branding_publish",
     targetType: "platform_settings_version",
     targetId: versionId,
@@ -532,6 +675,8 @@ export async function publishBrandingVersion(
     },
     reason,
     requestId,
+  }, async () => {
+    await repository.saveSettingsVersion(published);
   });
   return published;
 }
@@ -553,8 +698,10 @@ export async function savePaymentMetadata(
     status: input.secretReference ? "configured" : "unconfigured",
     updatedAt: now(),
   };
-  await repository.savePaymentConfig(stored);
-  await audit(repository, actor, {
+  await persistAdminMutation(repository, actor, {
+    kind: "payment_config.save",
+    payload: stored,
+  }, {
     action: "payment.config_update",
     targetType: "payment_provider_config",
     targetId: stored.id,
@@ -567,6 +714,8 @@ export async function savePaymentMetadata(
     },
     reason,
     requestId,
+  }, async () => {
+    await repository.savePaymentConfig(stored);
   });
 }
 
@@ -599,8 +748,10 @@ export async function savePlatformProviderMetadata(
     status: input.enabled ? "configured" : "disabled",
     updatedAt: now(),
   };
-  await repository.saveProviderConfig(stored);
-  await audit(repository, actor, {
+  await persistAdminMutation(repository, actor, {
+    kind: "provider_config.save",
+    payload: stored,
+  }, {
     action: "platform.provider_config_update",
     targetType: "platform_provider_config",
     targetId: stored.id,
@@ -613,6 +764,8 @@ export async function savePlatformProviderMetadata(
     },
     reason,
     requestId,
+  }, async () => {
+    await repository.saveProviderConfig(stored);
   });
 }
 export async function saveDomainBinding(
@@ -638,8 +791,10 @@ export async function saveDomainBinding(
     createdAt,
     updatedAt: createdAt,
   };
-  await repository.saveDomain(binding);
-  await audit(repository, actor, {
+  await persistAdminMutation(repository, actor, {
+    kind: "domain.save",
+    payload: binding,
+  }, {
     action: "domain.binding_save",
     targetType: "domain_binding",
     targetId: binding.id,
@@ -651,6 +806,8 @@ export async function saveDomainBinding(
     },
     reason,
     requestId,
+  }, async () => {
+    await repository.saveDomain(binding);
   });
   return binding;
 }
@@ -668,8 +825,10 @@ export async function saveChannelApplication(
     clientSecretHash: input.clientSecretHash,
     updatedAt: now(),
   };
-  await repository.saveChannelApp(safe);
-  await audit(repository, actor, {
+  await persistAdminMutation(repository, actor, {
+    kind: "channel_app.save",
+    payload: safe,
+  }, {
     action: "channel.application_save",
     targetType: "channel_app",
     targetId: safe.id,
@@ -682,6 +841,8 @@ export async function saveChannelApplication(
     },
     reason,
     requestId,
+  }, async () => {
+    await repository.saveChannelApp(safe);
   });
 }
 

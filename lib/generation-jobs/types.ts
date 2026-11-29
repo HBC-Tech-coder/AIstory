@@ -2,6 +2,7 @@ import type { ComfyUIModality } from "@/lib/providers/comfyui/types";
 
 export type GenerationJobProvider =
   | "comfyui"
+  | "gpu-connector-lan"
   | "localminidrama"
   | "volcengine-agent-plan";
 export type GenerationJobStatus =
@@ -36,8 +37,11 @@ export type GenerationJob = {
   cancelRequested?: boolean;
   errorCode?: string;
   errorMessage?: string;
-  notes?: Array<"cancel_requested_but_completed" | "artifact_unavailable">;
+  notes?: Array<"cancel_requested_but_completed" | "artifact_unavailable" | "delivery_unavailable">;
+  releaseClassification?: "non_publishable";
   artifact?: GenerationArtifact;
+  /** Immutable model original; SCAIL2 delivery is a separately cached artifact. */
+  rawArtifact?: GenerationArtifact;
   provenance: {
     purpose: "foreground";
     source: "aistory-studio";
@@ -67,6 +71,25 @@ export type ComfyUIGenerationJobInput = {
   force?: boolean;
   regenerationNonce?: string;
   idempotencyKey: string;
+  /** Project-scoped SCAIL2 source identities and staged Comfy references. */
+  scail2?: {
+    projectId: number;
+    motionAssetId: string;
+    imageAssetId: string;
+    motionVideo: string;
+    characterImage: string;
+    frames: number;
+    mirrorMotion: boolean;
+    outputPrefix: string;
+  };
+  scail2Restore?: {
+    projectId: number;
+    sourceJobId: string;
+    motionAssetId: string;
+    video: string;
+    contentFrames: number;
+    outputPrefix: string;
+  };
 };
 
 export type LocalMiniDramaImageJobInput = {
@@ -85,13 +108,53 @@ export type LocalMiniDramaImageJobInput = {
   idempotencyKey: string;
 };
 
+export type LanGpuVideoGenerateJobInput = {
+  taskType: "generate";
+  workflowId: string;
+  workflowSha256: string;
+  prompt: string;
+  negativePrompt?: string;
+  seed: number;
+  width: number;
+  height: number;
+  frames: number;
+  fps: number;
+  projectId?: number;
+  idempotencyKey: string;
+};
+
+export type LanGpuVideoUpscaleJobInput = {
+  taskType: "upscale";
+  workflowId: string;
+  workflowSha256: string;
+  sourceJobId: string;
+  width: number;
+  height: number;
+  frames: number;
+  fps: number;
+  preserveAudio: true;
+  projectId?: number;
+  idempotencyKey: string;
+};
+
+export type LanGpuVideoJobInput =
+  | LanGpuVideoGenerateJobInput
+  | LanGpuVideoUpscaleJobInput;
+
 export type StoredGenerationJob =
   | (GenerationJob & {
       provider: "comfyui";
       input: ComfyUIGenerationJobInput;
+      /** Server-only immutable registry selection captured before enqueue. */
+      workflowFingerprint?: string;
     })
   | (GenerationJob & {
       provider: "localminidrama";
       modality: "image";
       input: LocalMiniDramaImageJobInput;
+    })
+  | (GenerationJob & {
+      provider: "gpu-connector-lan";
+      modality: "video";
+      input: LanGpuVideoJobInput;
     });

@@ -33,7 +33,15 @@ export type BeatNext =
 export type BeatChoice = {
   id: string;
   label: string;
+  /** Optional authored-variable gates; unavailable choices stay visible but disabled. */
+  conditions?: AuthoredVariableCondition[];
   effect: BeatChoiceEffect;
+};
+
+export type AuthoredVariableCondition = {
+  variableId: string;
+  operator: "eq" | "neq" | "gte" | "lte" | "gt" | "lt";
+  value: number;
 };
 
 export type BeatChoiceEffect =
@@ -163,6 +171,48 @@ export function coerceOrientation(value: unknown): Orientation {
   return value === "portrait" ? "portrait" : "landscape";
 }
 
+export type SceneVideoSubtitleCue = {
+  id: string;
+  startMs: number;
+  endMs: number;
+  text: string;
+  speaker?: string;
+};
+
+export type SceneImageMedia = {
+  kind: "image";
+  /** Optional controlled URL; legacy scenes continue to use Scene.imageUrl. */
+  url?: string;
+};
+
+export type SceneVideoMedia = {
+  kind: "video";
+  /**
+   * A controlled AIstory URL. Player payloads never carry local paths,
+   * provider URLs, workflow ids, or provider task ids.
+   */
+  url: string;
+  assetId?: string;
+  posterUrl?: string;
+  durationMs?: number;
+  hasAudio?: boolean;
+  subtitles?: SceneVideoSubtitleCue[];
+  vttUrl?: string;
+  endBehavior?: "unlock-interaction" | "advance-beat" | "hold";
+  /** Whether the prominent skip-to-end control is available. Defaults to true. */
+  allowSkip?: boolean;
+  /**
+   * Deterministic authored transition used only with `advance-beat`.
+   * The same idempotent video-completion gate drives ended, seek-to-end and skip.
+   */
+  authoredTargetNodeId?: string;
+  authoredVariableDelta?: Record<string, number>;
+  /** Video frames are not vision/freeform targets unless authored explicitly. */
+  hotspotsEnabled?: boolean;
+};
+
+export type SceneMedia = SceneImageMedia | SceneVideoMedia;
+
 // ──────────────────────────────────────────────────────────────────────
 //  Scene — one background image + a graph of beats.
 //  The Director emits an entire Scene per call; the player navigates
@@ -174,6 +224,11 @@ export type Scene = {
   scenePrompt: string;
   beats: Beat[];
   entryBeatId: string;
+  /**
+   * Optional discriminated scene media. Missing means the legacy image path.
+   * `imageUrl` remains for backwards-compatible rendering and poster fallback.
+   */
+  media?: SceneMedia;
   /**
    * Stable English slug identifying the visual scene's location + time,
    * e.g. "classroom-dusk", "rooftop-night". When the next Scene shares this
@@ -334,6 +389,20 @@ export type CharacterVoice =
       /** Bailian/DashScope preset voice name, e.g. "Cherry". */
       voiceId: string;
       /** TTS model used at synth time, e.g. qwen3-tts-flash. */
+      model: string;
+      mimeType: string;
+    }
+  | {
+      /**
+       * Same-origin shared speech proxy. The voiceId is a provider preset name
+       * resolved locally from the character's structured voiceProfile (no
+       * network provision), and synthesis goes only to the fixed
+       * /api/local-models/speech endpoint. Never carries a real API key.
+       */
+      provider: "local_shared";
+      /** Provider preset voice id, e.g. "Chinese (Mandarin)_Gentleman". */
+      voiceId: string;
+      /** Speech model reported by the shared capabilities endpoint. */
       model: string;
       mimeType: string;
     };
@@ -792,7 +861,13 @@ export type TtsConfig = {
  *  when the server runs StepFun (saving Fast Origin Transfer bandwidth).
  *  `null` means no server-side TTS (silent). BYO client TTS takes precedence
  *  over this signal. */
-export type TtsProvider = "stepfun" | "xiaomi" | "bailian" | null;
+export type TtsProvider =
+  | "stepfun"
+  | "xiaomi"
+  | "bailian"
+  /** Same-origin shared speech proxy (/api/local-models/speech). */
+  | "local_shared"
+  | null;
 
 // /api/tts-provider — lightweight GET returning the server's TTS provider so
 // the client can shape beat-audio request bodies accordingly (see fetchBeatAudio

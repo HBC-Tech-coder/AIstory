@@ -120,6 +120,19 @@ export type ComfyUIWorkflowRequest = {
   characterStateRevision?: string;
   referenceRevision?: string;
   idempotencyKey: string;
+  /** Exact, operator-frozen SCAIL2 v1 source binding. Never browser-authored. */
+  scail2?: {
+    motionVideo: string;
+    characterImage: string;
+    frames: number;
+    outputPrefix: string;
+  };
+  /** Exact restoration work copy staged only from a succeeded SCAIL2 job. */
+  scail2Restore?: {
+    video: string;
+    contentFrames: number;
+    outputPrefix: string;
+  };
 };
 
 export type ComfyUIQueuedJob = {

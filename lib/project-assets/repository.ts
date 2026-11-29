@@ -9,10 +9,24 @@ import type {
   ProjectAssetList,
 } from "./types";
 
-type ProjectAssetStore = {
+export type ProjectAssetStore = {
   schemaVersion: 1;
   assets: ProjectAsset[];
 };
+
+/**
+ * A stable adoption identity already exists with a different project, content
+ * or type. The caller must fail closed rather than create a second asset or
+ * overwrite the original.
+ */
+export class ProjectAssetConflictError extends Error {
+  readonly code = "project_asset_conflict" as const;
+
+  constructor() {
+    super("Project asset adoption identity conflicts with an existing asset.");
+    this.name = "ProjectAssetConflictError";
+  }
+}
 
 const DEFAULT_ROOT = path.join(process.cwd(), ".aistory-assets");
 let mutationQueue = Promise.resolve();
@@ -135,6 +149,14 @@ export async function getProjectAsset(
   return asset ? structuredClone(asset) : undefined;
 }
 
+/** Exact cache URL lookup for the new SCAIL2 source privacy boundary. */
+export async function scail2SourceProjectsByCacheUrl(url: string): Promise<number[]> {
+  const assets = (await readStore()).assets;
+  return [...new Set(assets.filter((asset) =>
+    asset.provenance.source === "aistory-scail2-source" && asset.url === url,
+  ).map((asset) => asset.projectId))];
+}
+
 export async function saveProjectAssetIfAbsent(
   candidate: ProjectAsset,
 ): Promise<AdoptProjectAssetResult> {
@@ -145,6 +167,64 @@ export async function saveProjectAssetIfAbsent(
         asset.jobId === candidate.jobId,
     );
     if (existing) {
+      return { asset: structuredClone(existing), created: false };
+    }
+    store.assets.push(structuredClone(candidate));
+    return { asset: structuredClone(candidate), created: true };
+  });
+}
+
+/**
+ * Resolve an adoption identity across every project. Adoption identities are
+ * globally stable: a replay returns one asset, and a different project cannot
+ * mint a second asset for the same run/shot/request.
+ */
+export async function findProjectAssetByJobId(
+  jobId: string,
+): Promise<ProjectAsset | undefined> {
+  const asset = (await readStore()).assets.find(
+    (item) => item.jobId === jobId,
+  );
+  return asset ? structuredClone(asset) : undefined;
+}
+
+function sameAdoptedAsset(
+  existing: ProjectAsset,
+  candidate: ProjectAsset,
+): boolean {
+  return (
+    existing.projectId === candidate.projectId &&
+    existing.jobId === candidate.jobId &&
+    existing.provider === candidate.provider &&
+    existing.modality === candidate.modality &&
+    existing.status === candidate.status &&
+    existing.name === candidate.name &&
+    existing.url === candidate.url &&
+    existing.contentHash === candidate.contentHash &&
+    existing.contentType === candidate.contentType &&
+    existing.bytes === candidate.bytes &&
+    existing.orientation === candidate.orientation &&
+    JSON.stringify(existing.provenance) ===
+      JSON.stringify(candidate.provenance)
+  );
+}
+
+/**
+ * Strict adoption write used by production seams. Unlike the generation-job
+ * helper, an existing identity is only returned when every content/project
+ * field matches; otherwise the write fails closed without overwriting.
+ */
+export async function saveProjectAssetIfAbsentStrict(
+  candidate: ProjectAsset,
+): Promise<AdoptProjectAssetResult> {
+  return mutate((store) => {
+    const existing = store.assets.find(
+      (asset) => asset.jobId === candidate.jobId,
+    );
+    if (existing) {
+      if (!sameAdoptedAsset(existing, candidate)) {
+        throw new ProjectAssetConflictError();
+      }
       return { asset: structuredClone(existing), created: false };
     }
     store.assets.push(structuredClone(candidate));

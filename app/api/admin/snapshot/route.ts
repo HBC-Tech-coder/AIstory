@@ -2,16 +2,27 @@ import { NextResponse } from "next/server";
 import { requireAdmin } from "@/lib/admin/security";
 import {
   buildAdminSnapshot,
-  getAdminRepository,
+  getAdminRepositoryForActor,
 } from "@/lib/admin/service";
 
 export const runtime = "nodejs";
 
 export async function GET(): Promise<Response> {
-  const actor = await requireAdmin();
+  const actor = await requireAdmin(undefined, { allowIndependent: true });
   if (actor instanceof NextResponse) return actor;
-  const snapshot = await buildAdminSnapshot(getAdminRepository());
-  return NextResponse.json(snapshot, {
-    headers: { "Cache-Control": "no-store" },
-  });
+  try {
+    const repository = await getAdminRepositoryForActor(actor);
+    const snapshot = await buildAdminSnapshot(repository);
+    return NextResponse.json(snapshot, {
+      headers: { "Cache-Control": "no-store" },
+    });
+  } catch {
+    return NextResponse.json(
+      { error: "管理员数据暂时不可用。" },
+      {
+        status: 503,
+        headers: { "Cache-Control": "no-store" },
+      },
+    );
+  }
 }

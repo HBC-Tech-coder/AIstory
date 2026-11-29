@@ -70,7 +70,27 @@ export type LocalMiniDramaEpisode = {
   status?: string;
   video_url?: string | null;
   thumbnail?: string | null;
-  storyboards?: unknown[];
+  storyboards?: DreamFrameStoryboardDraft[];
+};
+
+/**
+ * Explicit, creator-authored storyboard data accepted by the donor bridge.
+ * Donor ids and episode bindings are intentionally absent: the server derives
+ * the real episode id after creating and reading back the donor drama.
+ */
+export type DreamFrameStoryboardDraft = {
+  storyboard_number?: number;
+  title?: string | null;
+  description?: string | null;
+  location?: string | null;
+  time?: string | null;
+  duration?: number;
+  dialogue?: string | null;
+  action?: string | null;
+  result?: string | null;
+  atmosphere?: string | null;
+  image_prompt?: string | null;
+  video_prompt?: string | null;
 };
 
 export type DreamFrameContinuationSettings = {

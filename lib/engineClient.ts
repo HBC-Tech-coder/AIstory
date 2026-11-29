@@ -11,6 +11,15 @@ import {
   resolveEngineConfig,
 } from "@/lib/clientModelConfig";
 import { loadClientTtsConfig } from "@/lib/clientTtsConfig";
+import {
+  preferPersonalConfiguration,
+  isLocalSharedProviderConfig,
+  preferSharedLocalModels,
+  readLocalModelSource,
+  resolveSharedEngineConfig,
+  resolveSharedProviderConfig,
+  resolveSharedTtsConfig,
+} from "@/lib/local-models/client";
 import { chat, generateImage } from "@infiplot/ai-client";
 import { coerceOrientation } from "@infiplot/types";
 import { buildPainterPrompt } from "@/lib/engine/prompts";
@@ -29,6 +38,7 @@ import type {
   EngineConfig,
   InsertBeatRequest,
   InsertBeatResponse,
+  ProviderConfig,
   SceneRequest,
   SceneResponse,
   SceneStreamEvent,
@@ -42,11 +52,19 @@ import type {
   VisionResponse,
 } from "@infiplot/types";
 
-function getClientConfig(): EngineConfig | null {
-  const modelCfg = readStoredModelConfig();
-  const ttsCfg = loadClientTtsConfig();
-  if (!modelCfg) return null;
-  return resolveEngineConfig(modelCfg, ttsCfg);
+async function getClientConfig(): Promise<EngineConfig | null> {
+  const modelCfg = preferSharedLocalModels() ? null : readStoredModelConfig();
+  if (modelCfg) {
+    // Personal BYOK always wins — including an incomplete personal config,
+    // whose resolver throws a friendly error instead of silently falling
+    // back to the shared backend.
+    const personal = resolveEngineConfig(modelCfg, loadClientTtsConfig());
+    return preferPersonalConfiguration(personal, null);
+  }
+  const shared = await resolveSharedEngineConfig();
+  if (!shared && readLocalModelSource() !== "auto") throw new Error("所选模型配置不可用，请在设置中检查配置来源。");
+  if (shared && !preferSharedLocalModels()) shared.tts = loadClientTtsConfig() ?? shared.tts;
+  return preferPersonalConfiguration(null, shared);
 }
 
 const clientStyleCache = new Map<string, StyleHotSwapResponse>();
@@ -101,8 +119,8 @@ type RawStyleRewrite = {
   }>;
 };
 
-async function applyByokStyleHotSwap(
-  model: NonNullable<ReturnType<typeof readStoredModelConfig>>,
+async function applyClientStyleHotSwap(
+  providers: { text: () => ProviderConfig; image: () => ProviderConfig },
   req: StyleHotSwapRequest,
 ): Promise<StyleHotSwapResponse> {
   const entry = req.session.history.find(
@@ -115,7 +133,7 @@ async function applyByokStyleHotSwap(
   );
 
   if (req.action === "redraw-current") {
-    const image = resolveStoredProviderConfig(model, "image");
+    const image = providers.image();
     const cacheKey = currentStyleCacheKeys(
       req.session,
       req.sceneId,
@@ -159,7 +177,7 @@ async function applyByokStyleHotSwap(
   if (authored?.authorLocked && !isAuthoredAiContinuationAllowed(authored)) {
     throw new Error("作者锁定章节不允许 AI 改写原稿。");
   }
-  const text = resolveStoredProviderConfig(model, "text");
+  const text = providers.text();
   const cacheKey = currentStyleCacheKeys(
     req.session,
     req.sceneId,
@@ -238,8 +256,38 @@ export class AuthRequiredError extends Error {
   }
 }
 
+export class GenerationRequestError extends Error {
+  readonly code?: string;
+  readonly status: number;
+
+  constructor(
+    message: string,
+    status: number,
+    code?: string,
+  ) {
+    super(message);
+    this.name = "GenerationRequestError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+const PLATFORM_GENERATION_UNAVAILABLE_CODES = new Set([
+  "PLATFORM_MANAGED_DISABLED",
+  "PLATFORM_MANAGED_FORBIDDEN",
+  "PLATFORM_PRICING_UNAVAILABLE",
+  "PRODUCTION_DATABASE_GATE_UNAVAILABLE",
+]);
+
+export function isPlatformGenerationUnavailable(error: unknown): boolean {
+  return error instanceof GenerationRequestError
+    && !!error.code
+    && PLATFORM_GENERATION_UNAVAILABLE_CODES.has(error.code);
+}
+
 type ErrorPayload = {
   error?: string;
+  code?: string;
   quote?: AuthRequiredError["quote"];
 };
 
@@ -272,9 +320,8 @@ async function postJson<T>(path: string, body: unknown): Promise<T> {
     if (res.status === 401) {
       throw new AuthRequiredError(data.error, data.quote);
     }
-    let message = `HTTP ${res.status}`;
-    if (data.error) message = data.error;
-    throw new Error(message);
+    const message = data.error || `HTTP ${res.status}`;
+    throw new GenerationRequestError(message, res.status, data.code);
   }
   return res.json() as Promise<T>;
 }
@@ -344,9 +391,8 @@ async function fetchSSE<T>(
     if (res.status === 401) {
       throw new AuthRequiredError(data.error, data.quote);
     }
-    let message = `HTTP ${res.status}`;
-    if (data.error) message = data.error;
-    throw new Error(message);
+    const message = data.error || `HTTP ${res.status}`;
+    throw new GenerationRequestError(message, res.status, data.code);
   }
 
   if (!emit || !res.headers.get("content-type")?.includes("text/event-stream")) {
@@ -396,16 +442,23 @@ async function fetchSSE<T>(
 // Otherwise they fall back to the server-side API routes, which read
 // environment variables — useful for Vercel deploys that already supply keys.
 
-// Probe the server's TTS provider so fetchBeatAudio can shape its request body
-// (skip the ~220KB Xiaomi reference audio when the server runs StepFun).
+// Probe the TTS provider so fetchBeatAudio can shape its request body (skip
+// the ~220KB Xiaomi reference audio when the server runs StepFun).
 //
-// BYO precedence: when the browser has a client model config (BYO mode),
-// voice synthesis always runs locally against the user's own Xiaomi key, so
-// the server provider is irrelevant — return "xiaomi" synchronously without a
-// round-trip. Non-BYO → GET /api/tts-provider. Errors degrade to null (the
-// caller then sends voice fields defensively and the server normalizes).
+// Precedence: personal device TTS → shared same-origin speech → legacy
+// server /api/tts-provider probe. The shared branch returns local_shared
+// WITHOUT calling the old platform endpoint. Errors on the legacy probe
+// degrade to null (the caller then sends voice fields defensively and the
+// server normalizes).
 export async function getTtsProvider(): Promise<TtsProvider> {
-  if (loadClientTtsConfig()) return "xiaomi";
+  // Personal device TTS keeps its existing meaning ("xiaomi" is the legacy
+  // client-direct tag used by fetchBeatAudio).
+  if (!preferSharedLocalModels() && loadClientTtsConfig()) return "xiaomi";
+  // Shared same-origin speech fallback. When configured, report it WITHOUT
+  // probing the old platform /api/tts-provider endpoint.
+  const sharedTts = await resolveSharedTtsConfig();
+  if (sharedTts) return "local_shared";
+  if (readLocalModelSource() !== "auto") return null;
   try {
     const data = await getJson<{ provider: TtsProvider }>("/api/tts-provider");
     return data.provider;
@@ -423,8 +476,11 @@ export async function startSession(
   req: StartRequest,
   emit?: (event: SceneStreamEvent) => void,
 ): Promise<StartResponse> {
-  const config = getClientConfig();
+  const config = await getClientConfig();
   if (config) {
+    if (isLocalSharedProviderConfig(config.text, "text") && isLocalSharedProviderConfig(config.image, "image")) {
+      return fetchSSE<StartResponse>("/api/local-models/story/start", req, emit ?? (() => {}));
+    }
     return startSessionClient(config, req, emit);
   }
   return fetchSSE<StartResponse>("/api/start", {
@@ -437,9 +493,16 @@ export async function requestScene(
   req: SceneRequest,
   emit?: (event: SceneStreamEvent) => void,
 ): Promise<SceneResponse> {
-  const config = getClientConfig();
+  const config = await getClientConfig();
   if (config) {
-    return requestSceneClient(config, req, emit);
+    if (isLocalSharedProviderConfig(config.text, "text") && isLocalSharedProviderConfig(config.image, "image")) {
+      const data = await fetchSSE<SceneResponse>("/api/local-models/story/scene", {
+        ...req, session: stripVoicesForTransport(req.session),
+      }, emit ?? (() => {}));
+      data.characters = mergeCharactersPreserveVoice(req.session.characters, data.characters);
+      return data;
+    }
+    return requestSceneClient(req.speculation?.includeAudio === false ? { ...config, tts: undefined } : config, req, emit);
   }
   const data = await fetchSSE<SceneResponse>("/api/scene", {
     ...req,
@@ -458,7 +521,15 @@ export async function requestScene(
  * BYO model mode has no server queue, so promotion is a no-op there.
  */
 export async function promoteSpeculativeBranch(req: SceneRequest): Promise<void> {
-  if (readStoredModelConfig()) return;
+  if (!preferSharedLocalModels() && readStoredModelConfig()) return;
+  if (await resolveSharedEngineConfig()) {
+    try {
+      await postJson<{ promoted: boolean }>("/api/local-models/story/scene", {
+        ...req, command: "promote", session: stripVoicesForTransport(req.session),
+      });
+    } catch { /* The original generation still completes into the cache. */ }
+    return;
+  }
   try {
     await postJson<{ promoted: boolean }>("/api/speculative-branch", {
       ...req,
@@ -474,6 +545,7 @@ export async function promoteSpeculativeBranch(req: SceneRequest): Promise<void>
 
 export async function cancelSpeculativeBranch(req: SceneRequest): Promise<void> {
   if (readStoredModelConfig()) return;
+  if (await resolveSharedEngineConfig()) return;
   try {
     await postJson<{ cancelled: boolean }>("/api/speculative-branch", {
       ...req,
@@ -491,10 +563,27 @@ export async function cancelSpeculativeBranch(req: SceneRequest): Promise<void> 
 export async function applyStyleHotSwap(
   req: StyleHotSwapRequest,
 ): Promise<StyleHotSwapResponse> {
-  const model = readStoredModelConfig();
+  const model = preferSharedLocalModels() ? null : readStoredModelConfig();
   if (model) {
-    return applyByokStyleHotSwap(model, req);
+    // Capability-specific resolution stays lazy so a text-only personal config
+    // can still rewrite, and an image-only config can still redraw — exactly
+    // like the previous BYOK style path.
+    return applyClientStyleHotSwap(
+      {
+        text: () => resolveStoredProviderConfig(model, "text"),
+        image: () => resolveStoredProviderConfig(model, "image"),
+      },
+      req,
+    );
   }
+  const shared = await resolveSharedEngineConfig();
+  if (shared) {
+    return applyClientStyleHotSwap(
+      { text: () => shared.text, image: () => shared.image },
+      req,
+    );
+  }
+  if (readLocalModelSource() !== "auto") throw new Error("所选模型配置不可用");
   return postJson<StyleHotSwapResponse>("/api/style-hot-swap", {
     ...req,
     credentialMode: "platform_managed",
@@ -503,12 +592,23 @@ export async function applyStyleHotSwap(
 }
 
 export async function visionDecide(req: VisionRequest): Promise<VisionResponse> {
-  const model = readStoredModelConfig();
+  const model = preferSharedLocalModels() ? null : readStoredModelConfig();
   if (model) {
     const config = resolveEngineConfig(model, loadClientTtsConfig());
     config.vision = resolveStoredProviderConfig(model, "vision");
     return visionDecideClient(config, req);
   }
+  const shared = await resolveSharedEngineConfig();
+  if (shared) {
+    // Only intercept actual vision when the backend advertises the role; a
+    // missing role is not fabricated into a fake vision model.
+    const sharedVision = await resolveSharedProviderConfig("vision");
+    if (sharedVision) {
+      shared.vision = sharedVision;
+      return visionDecideClient(shared, req);
+    }
+  }
+  if (readLocalModelSource() !== "auto") throw new Error("所选图像理解模型不可用");
   return postJson<VisionResponse>("/api/vision", {
     ...req,
     credentialMode: "platform_managed",
@@ -519,7 +619,7 @@ export async function visionDecide(req: VisionRequest): Promise<VisionResponse> 
 export async function classifyFreeform(
   req: FreeformClassifyRequest,
 ): Promise<FreeformClassifyResponse> {
-  const config = getClientConfig();
+  const config = await getClientConfig();
   if (config) {
     return classifyFreeformClient(config, req);
   }
@@ -533,7 +633,7 @@ export async function classifyFreeform(
 export async function requestInsertBeat(
   req: InsertBeatRequest,
 ): Promise<InsertBeatResponse> {
-  const config = getClientConfig();
+  const config = await getClientConfig();
   if (config) {
     return requestInsertBeatClient(config, req);
   }

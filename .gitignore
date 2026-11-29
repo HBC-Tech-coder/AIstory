@@ -25,10 +25,55 @@ pids
 .aistory-admin
 .aistory-accounts
 .aistory-comfyui
+.aistory-park-comfy
 .aistory-jobs
 .aistory-assets
+.aistory-video-assets
+.aistory-video-stories
+.aistory-video-ab
+.aistory-gpu-coordinator-lab
+.aistory-gpu
+.aistory-passport-isolated-test
 .test-asset-continuity-*
 .test-project-assets-*
+/.test-*/
+/runs/
+
+# Local review/executor artifacts and generated release evidence are not
+# maintainable product source and may contain machine-specific paths.
+/.tmp-doc-review/
+/deepseek-tasks/
+/deploy/
+/release-evidence/
+/qa/
+/integration.patch
+/*.obj
+/*.o
+
+# Only the five manifest-approved public demo videos ship with the test kit.
+/public/case-studies/*/assets/*.mp4
+!/public/case-studies/world-model-anime-sunset/assets/demo.mp4
+!/public/case-studies/world-model-close-encounter/assets/demo.mp4
+!/public/case-studies/world-model-forest-friend/assets/demo.mp4
+!/public/case-studies/world-model-little-chef/assets/demo.mp4
+!/public/case-studies/world-model-midnight-heartbeat/assets/demo.mp4
+
+# Guard against accidental recursive workspace copies.
+/app/app/
+/components/components/
+/lib/lib/
+
+# Vendored LocalMiniDrama source only; provider configuration and runtime
+# databases must never enter the source snapshot.
+/vendor/localminidrama/**/data/
+/vendor/localminidrama/**/storage/
+/vendor/localminidrama/**/configs/ai-configs*.json
+/vendor/localminidrama/**/*.db*
+/vendor/localminidrama/**/*.sqlite*
+/vendor/localminidrama/**/.env*
+/vendor/localminidrama/backend-node/configs/config.yaml
+/vendor/localminidrama/**/*.pem
+/vendor/localminidrama/**/*.key
 
 .open-next
 .wrangler
@@ -66,10 +111,12 @@ users.md
 
 # Local source material, review renders, and generated delivery packages stay
 # off GitHub. Runtime-safe derived case assets live under public/case-studies.
-content
+/content/*
+!/content/case-studies.catalog.json
+!/content/featured-stories.manifest.json
 /Downloads/
 /docs
-experiments
+/experiments/
 
 # Local model/workflow archives can be many gigabytes and are never source.
 /*.rar
@@ -96,3 +143,6 @@ pitch/
 Dockerfile.opendeploy
 
 piolium/
+
+# Workstation-only shared model selection; credentials remain in donor storage.
+/.aistory-local-models.json
