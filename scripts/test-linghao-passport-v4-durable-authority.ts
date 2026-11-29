@@ -246,19 +246,49 @@ const client: LinghaoPassportV4AuthRpcClient = {
 
 const repository = createLinghaoPassportV4DurableAuthority(client, environment);
 await repository.assertReady();
+const reserveInput = {
+  familyHash: hashes.family,
+  transactionHash: hashes.transaction,
+  stateHash: hashes.state,
+  nonceHash: hashes.nonce,
+  rateBucketHash: hashes.bucket,
+  verifierEnvelope: envelope,
+};
 assert.equal(
-  (
-    await repository.reserveStart({
-      familyHash: hashes.family,
-      transactionHash: hashes.transaction,
-      stateHash: hashes.state,
-      nonceHash: hashes.nonce,
-      rateBucketHash: hashes.bucket,
-      verifierEnvelope: envelope,
-    })
-  ).status,
+  (await repository.reserveStart(reserveInput)).status,
   "reserved",
 );
+const reserveWarnings: string[] = [];
+const priorWarning = console.warn;
+console.warn = (value: unknown) => { reserveWarnings.push(String(value)); };
+try {
+  const withReserveError = (error: unknown) => createLinghaoPassportV4DurableAuthority({
+    async rpc(name) {
+      return name === "aistory_linghao_passport_v4_auth_posture"
+        ? { data: LINGHAO_PASSPORT_V4_AUTH_DATABASE_GATE_VERSION, error: null }
+        : { data: null, error };
+    },
+  }, environment);
+  assert.deepEqual(
+    await withReserveError({ code: "P0001", message: "family unavailable" }).reserveStart(reserveInput),
+    { status: "family_unavailable" },
+  );
+  await assert.rejects(
+    () => withReserveError({ code: "P0001", message: "private-other-error" }).reserveStart(reserveInput),
+    /DURABLE_AUTHORITY_UNAVAILABLE/,
+  );
+  await assert.rejects(
+    () => withReserveError({ code: "PGRST002", message: "family unavailable" }).reserveStart(reserveInput),
+    /DURABLE_AUTHORITY_UNAVAILABLE/,
+  );
+} finally {
+  console.warn = priorWarning;
+}
+assert.deepEqual(reserveWarnings, [
+  JSON.stringify({ event: "linghao_passport_v4_reserve_diagnostic", stage: "rpc_family_unavailable" }),
+  JSON.stringify({ event: "linghao_passport_v4_reserve_diagnostic", stage: "rpc_rejected" }),
+  JSON.stringify({ event: "linghao_passport_v4_reserve_diagnostic", stage: "rpc_rejected" }),
+]);
 await repository.cancelStart(hashes.transaction);
 assert.equal(
   (await repository.consumeCallback(hashes.transaction, hashes.state)).status,

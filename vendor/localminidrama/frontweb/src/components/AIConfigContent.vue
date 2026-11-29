@@ -1195,6 +1195,7 @@ import { ref, computed, onMounted, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus, MagicStick, QuestionFilled, Download, Upload, Delete, ChatDotRound, Picture, Film, VideoCamera, Key, Microphone, Folder } from '@element-plus/icons-vue'
 import { aiAPI } from '@/api/ai'
+import { buildConnectionTestPayload } from '@/utils/connectionTestPayload'
 import { generationSettingsAPI } from '@/api/prompts'
 import PromptEditor from '@/components/PromptEditor.vue'
 import SceneModelMap from '@/components/SceneModelMap.vue'
@@ -2132,15 +2133,7 @@ async function openTest(row) {
   testError.value = ''
   testServiceType.value = row.service_type || 'text'
   try {
-    await aiAPI.testConnection({
-      base_url: row.base_url,
-      api_key: row.api_key,
-      model: Array.isArray(row.model) ? row.model[0] : row.model,
-      provider: row.provider,
-      endpoint: row.endpoint,
-      service_type: row.service_type,
-      settings: row.settings
-    })
+    await aiAPI.testConnection(buildConnectionTestPayload(row))
     testResult.value = true
   } catch (e) {
     testResult.value = false

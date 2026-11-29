@@ -1,18 +1,22 @@
 "use client";
 
-import { useRef, useState, type FormEvent } from "react";
+import { useRef, useState, useTransition, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
+import { AdminLoginUnavailable } from "./AdminLoginUnavailable";
 
 export function AdminLoginForm({
   localAdminAvailable,
+  independentAdminConfigured,
   sessionEnded = false,
   passwordChanged = false,
 }: {
   localAdminAvailable: boolean;
+  independentAdminConfigured: boolean;
   sessionEnded?: boolean;
   passwordChanged?: boolean;
 }) {
   const router = useRouter();
+  const [checking, startChecking] = useTransition();
   const busy = useRef(false);
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
@@ -22,7 +26,7 @@ export function AdminLoginForm({
 
   async function submitIndependent(event: FormEvent) {
     event.preventDefault();
-    if (busy.current) return;
+    if (busy.current || !independentAdminConfigured) return;
     busy.current = true;
     setPending(true);
     setError("");
@@ -103,6 +107,12 @@ export function AdminLoginForm({
         </p>
       ) : null}
 
+      {!independentAdminConfigured ? (
+        <AdminLoginUnavailable
+          checking={checking}
+          onRetry={() => startChecking(() => router.refresh())}
+        />
+      ) : (
       <form onSubmit={submitIndependent} className="space-y-4">
         <div>
           <h2 className="text-base font-medium text-stone-900">
@@ -153,6 +163,7 @@ export function AdminLoginForm({
           {pending ? "验证中…" : "登录"}
         </button>
       </form>
+      )}
 
       {localAdminAvailable ? (
         <form

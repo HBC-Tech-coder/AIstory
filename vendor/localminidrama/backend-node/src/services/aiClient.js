@@ -5,6 +5,32 @@ const { flattenModelIds, pickModelId, remapArkModelId } = require('./modelId');
 const https = require('https');
 const http = require('http');
 
+// Reuse the verified exact-host resolver already used for media download.
+// The workstation resolver can return a TUN fake IP. Resolve only the fixed
+// Ark API or official Beijing Model Studio chat endpoint before dispatch;
+// TLS still validates the original hostname and an ambiguous POST is not retried.
+let pinnedProviderLookup;
+function shouldUseArkLookup(parsed) {
+  return parsed.protocol === 'https:' && parsed.hostname === 'ark.cn-beijing.volces.com' &&
+    (parsed.port === '' || parsed.port === '443');
+}
+function shouldUseDashScopeLookup(parsed) {
+  return parsed.protocol === 'https:' && parsed.hostname === 'dashscope.aliyuncs.com' &&
+    (parsed.port === '' || parsed.port === '443') &&
+    parsed.pathname === '/compatible-mode/v1/chat/completions';
+}
+function lookupPinnedProvider(hostname, options, callback) {
+  if (!pinnedProviderLookup) pinnedProviderLookup = require('./mediaToolsDownload').createProviderLookup();
+  pinnedProviderLookup(hostname).then((entries) => {
+    const first = Array.isArray(entries) ? entries[0] : entries;
+    if (!first || typeof first.address !== 'string') {
+      callback(new Error('provider_dns_unavailable'));
+      return;
+    }
+    callback(null, first.address, first.family || 4);
+  }, () => callback(new Error('provider_dns_unavailable')));
+}
+
 /**
  * 非流式 POST，发送 JSON body，等待完整 HTTP 响应后返回。
  * 用于视觉分析等短请求，兼容 o-series 推理模型和各种第三方代理。
@@ -28,6 +54,9 @@ function postJSONNonStream(url, headers, body, timeoutMs = 120000) {
       // 避免 Windows/Electron 优先连不可达的 IPv6（Cloudflare）导致 ETIMEDOUT
       family: 4,
     };
+    if (shouldUseArkLookup(parsed) || shouldUseDashScopeLookup(parsed)) {
+      options.lookup = lookupPinnedProvider;
+    }
 
     const req = mod.request(options, (res) => {
       const chunks = [];
@@ -83,6 +112,9 @@ function postJSONWithTimeout(url, headers, body, timeoutMs = 600000) {
       // 避免 Windows/Electron 优先连不可达的 IPv6（Cloudflare）导致 ETIMEDOUT
       family: 4,
     };
+    if (shouldUseArkLookup(parsed) || shouldUseDashScopeLookup(parsed)) {
+      options.lookup = lookupPinnedProvider;
+    }
 
     const req = mod.request(options, (res) => {
       const chunks = [];
@@ -138,6 +170,9 @@ function postJSONStream(url, headers, body, silenceTimeoutMs = 60000, onProgress
       // 避免 Windows/Electron 优先连不可达的 IPv6（Cloudflare）导致 ETIMEDOUT
       family: 4,
     };
+    if (shouldUseArkLookup(parsed) || shouldUseDashScopeLookup(parsed)) {
+      options.lookup = lookupPinnedProvider;
+    }
 
     let silenceTimer = null;
     const resetSilenceTimer = () => {
@@ -842,6 +877,10 @@ module.exports = {
   EXTRACT_PROMPTS,
   isRefusalResponse,
   postJSONWithTimeout,
+  postJSONStream,
+  postJSONNonStream,
+  shouldUseArkLookup,
+  shouldUseDashScopeLookup,
   isMaxTokensParamError,
   parseMaxTokensLimitFromError,
   resolveArkTextModel,

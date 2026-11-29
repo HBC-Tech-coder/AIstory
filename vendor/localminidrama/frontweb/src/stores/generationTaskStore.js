@@ -111,7 +111,7 @@ export const useGenerationTaskStore = defineStore('generationTask', () => {
         error: error || '',
         finishedAt: Date.now(),
       })
-      const delay = status === 'failed' ? 8000 : 3000
+      const delay = status === 'failed' || status === 'uncertain' ? 8000 : 3000
       setTimeout(() => _deleteTask(key), delay)
     }
   }
@@ -144,6 +144,15 @@ export const useGenerationTaskStore = defineStore('generationTask', () => {
     const keys = taskId ? _findKeysByTaskId(taskId) : [key]
     if (keys.length === 0 && key) keys.push(key)
     _finishKeys(keys, 'failed', error)
+  }
+
+  function markUncertain(meta, error) {
+    const key = typeof meta === 'string' ? meta : taskKey(meta)
+    const existing = tasks.value.get(key)
+    const taskId = existing?.taskId || (typeof meta === 'object' ? meta?.taskId : null)
+    const keys = taskId ? _findKeysByTaskId(taskId) : [key]
+    if (keys.length === 0 && key) keys.push(key)
+    _finishKeys(keys, 'uncertain', error)
   }
 
   function isRunning(meta) {
@@ -270,7 +279,7 @@ export const useGenerationTaskStore = defineStore('generationTask', () => {
     const promise = new Promise((resolve) => {
       const tick = async () => {
         if (stopped || cancelledPollTaskIds.value.has(taskId)) {
-          markFailed(key, '任务轮询已停止')
+          markUncertain(key, '任务轮询已停止')
           return resolve({ status: 'cancelled', error: '任务轮询已停止' })
         }
         attempts++
@@ -311,7 +320,7 @@ export const useGenerationTaskStore = defineStore('generationTask', () => {
         } else {
           const timeoutMsg = options.timeoutMessage
             || '生成任务已超时（超过15分钟），请刷新页面查看是否已完成'
-          markFailed(key, timeoutMsg)
+          markUncertain(key, timeoutMsg)
           if (showTimeoutToast && options.ElMessage) {
             options.ElMessage.warning(timeoutMsg)
           }
@@ -642,6 +651,7 @@ export const useGenerationTaskStore = defineStore('generationTask', () => {
     markRunning,
     markDone,
     markFailed,
+    markUncertain,
     isRunning,
     getRunningForEpisode,
     getAllRunningTasks,

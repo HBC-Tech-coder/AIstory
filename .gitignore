@@ -25,6 +25,7 @@ pids
 .aistory-admin
 .aistory-accounts
 .aistory-comfyui
+.aistory-park-comfy
 .aistory-jobs
 .aistory-assets
 .aistory-video-assets
@@ -32,8 +33,11 @@ pids
 .aistory-video-ab
 .aistory-gpu-coordinator-lab
 .aistory-gpu
+.aistory-passport-isolated-test
 .test-asset-continuity-*
 .test-project-assets-*
+/.test-*/
+/runs/
 
 # Local review/executor artifacts and generated release evidence are not
 # maintainable product source and may contain machine-specific paths.
@@ -44,6 +48,7 @@ pids
 /qa/
 /integration.patch
 /*.obj
+/*.o
 
 # Only the five manifest-approved public demo videos ship with the test kit.
 /public/case-studies/*/assets/*.mp4
@@ -66,6 +71,7 @@ pids
 /vendor/localminidrama/**/*.db*
 /vendor/localminidrama/**/*.sqlite*
 /vendor/localminidrama/**/.env*
+/vendor/localminidrama/backend-node/configs/config.yaml
 /vendor/localminidrama/**/*.pem
 /vendor/localminidrama/**/*.key
 
@@ -137,3 +143,6 @@ pitch/
 Dockerfile.opendeploy
 
 piolium/
+
+# Workstation-only shared model selection; credentials remain in donor storage.
+/.aistory-local-models.json

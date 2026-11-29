@@ -21,10 +21,13 @@ import {
   previewMetricLabel,
   resolveRoleCard,
   rewriteDraftNotice,
+  searchMobileStories,
   withMobileReturnTo,
   type StoryCharacter,
 } from "@/lib/mobilePreviewPolicy";
 import { WORLD_MODEL_DEMOS } from "@/lib/world-model-demos/catalog";
+import { readStoredModelConfig } from "@/lib/clientModelConfig";
+import { fetchLocalModelCapabilities, readLocalModelSource } from "@/lib/local-models/client";
 import type { BranchPrefetchDepth } from "@infiplot/types";
 
 const MOBILE_ASSET_ROOT = "/aistory/mobile-v1";
@@ -112,7 +115,7 @@ const prototypeStories: MobileHistoryStory[] = [
 const createActions = [
   { icon: "fa-image", title: "上传图片", text: "从人物、地点、情绪和线索进入故事。" },
   { icon: "fa-film", title: "上传视频", text: "把短片结尾扩成互动影游。" },
-  { icon: "fa-pen-nib", title: "写一句故事", text: "生成标题、角色和首个节点。" },
+  { icon: "fa-pen-nib", title: "写一句故事", text: "打开故事创作，填写内容后点击“开始”生成。" },
   { icon: "fa-id-card", title: "使用角色", text: "用收藏角色快速开新故事。" },
   { icon: "fa-book-open", title: "导入小说", text: "自动拆章、提取角色和关键选择点。" },
 ];
@@ -158,11 +161,14 @@ export function MobileDreamFrameApp() {
   const [tip, setTip] = useState("");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [usageRefreshKey, setUsageRefreshKey] = useState(0);
+  const [sharedModelsReady, setSharedModelsReady] = useState(false);
+  const [sharedSpeechReady, setSharedSpeechReady] = useState(false);
   const [branchPrefetchDepth, setBranchPrefetchDepth] =
     useState<BranchPrefetchDepth>(1);
   const [storySeed, setStorySeed] = useState("毕业照 / 沈知遥 / 十年后短信");
   const [rewriteSeed, setRewriteSeed] = useState("我想让沈知遥在宴会开始前离开，并收到另一个自己的短信。");
   const [activeStoryIndex, setActiveStoryIndex] = useState(0);
+  const [searchQuery, setSearchQuery] = useState("");
   const touchStartYRef = useRef<number | null>(null);
   const wheelLockedRef = useRef(false);
 
@@ -181,6 +187,19 @@ export function MobileDreamFrameApp() {
     const timer = window.setTimeout(() => setTip(""), 2200);
     return () => window.clearTimeout(timer);
   }, [tip]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void fetchLocalModelCapabilities().then((capabilities) => {
+      const mode = readLocalModelSource();
+      const usesShared = mode === "shared" || (mode === "auto" && !readStoredModelConfig());
+      if (cancelled) return;
+      const ready = usesShared && capabilities.enabled && !!capabilities.roles.text && !!capabilities.roles.image;
+      setSharedModelsReady(ready);
+      setSharedSpeechReady(ready && !!capabilities.roles.speech);
+    });
+    return () => { cancelled = true; };
+  }, [settingsOpen]);
 
   const templateStories = useMemo(() => {
     const male = buildFallbackCards("男性向");
@@ -207,9 +226,14 @@ export function MobileDreamFrameApp() {
     [templateStories],
   );
   const storyCount = stories.length;
+  const searchResults = useMemo(() => searchMobileStories(stories, searchQuery), [stories, searchQuery]);
 
   const activeStory = stories[activeStoryIndex % storyCount] ?? prototypeStories[0]!;
-  const activeChoiceLabels = activeStory.choiceLabels ?? ["打开短信", "删除短信"];
+  // Only world-model demos currently carry reviewed choice labels in this
+  // lightweight feed projection. Never invent story-specific choices for the
+  // authored cards: both actions lead to the real player, which owns the
+  // reachable beat graph and its actual choices.
+  const activeChoiceLabels = activeStory.choiceLabels ?? ["进入剧情", "查看完整故事"];
   const feedImage =
     activeStory.id === "missing-graduation"
       ? `${MOBILE_ASSET_ROOT}/story-banquet.png`
@@ -434,10 +458,10 @@ export function MobileDreamFrameApp() {
             ) : (
               <div className="mobile-df-list">
                 <WorldItem
-                  state="创作者可见 · 全量节点"
+                  state="示例结构 · 未接入创作者数据"
                   title="第2章分支池"
-                  text="当前公开 36 条分支，推荐位 3 条，作者钦定 1 条。"
-                  meta={["主线回流 +8,420", "分支收益 +390", "待审核 6"]}
+                  text="此处展示分支池的界面结构；实际分支请进入完整世界线查看。"
+                  meta={["示例数据", "收益未接入", "审核未接入"]}
                 />
                 <WorldItem
                   state="可升级视频"
@@ -470,7 +494,8 @@ export function MobileDreamFrameApp() {
                   type="button"
                   className={action.title === "导入小说" ? "wide" : ""}
                   onClick={() => {
-                    if (action.title === "导入小说") setTip("小说导入为预览入口：尚未接入自动拆章与节点提取。");
+                    if (action.title === "写一句故事") window.location.href = lp("/?compose=1");
+                    else if (action.title === "导入小说") setTip("小说导入为预览入口：尚未接入自动拆章与节点提取。");
                     else setTip(`${action.title}：预览入口，尚未接入生成流程。`);
                   }}
                 >
@@ -484,7 +509,8 @@ export function MobileDreamFrameApp() {
             </div>
             <UsageDisclosureNote
               action="start_custom"
-              audioEnabled
+              sharedLocal={sharedModelsReady}
+              audioEnabled={!sharedModelsReady || sharedSpeechReady}
               prefetchDepth={branchPrefetchDepth}
               refreshKey={usageRefreshKey}
               className="mx-4 mt-3"
@@ -507,8 +533,8 @@ export function MobileDreamFrameApp() {
                 <span><strong>示例</strong>横竖屏资产</span>
               </div>
               <div className="mobile-df-row-actions mobile-df-single-action">
-                <button type="button" onClick={() => setTip("支持粘贴文本或上传小说文档")}>
-                  上传文档
+                <button type="button" onClick={() => setTip("此处是小说导入预览，尚未接入文档上传；可前往首页使用已有的故事导入入口。")}>
+                  上传文档（预览）
                 </button>
               </div>
             </div>
@@ -517,17 +543,24 @@ export function MobileDreamFrameApp() {
 
         {tab === "discover" && (
           <section className="mobile-df-scroll-screen">
-            <PageHead title="发现" pill="热榜 / 搜索" onBack={() => go("feed")} />
-            <button className="mobile-df-search" type="button" onClick={() => setTip("搜索支持剧名、角色、剧情关键词")}>
-              <span>沈知遥 十年后短信</span>
-              <i className="fa-solid fa-magnifying-glass" />
-            </button>
+            <PageHead title="发现" pill="本地剧集目录搜索" onBack={() => go("feed")} />
+            <label className="mobile-df-search">
+              <input
+                type="search"
+                value={searchQuery}
+                onChange={(event) => setSearchQuery(event.target.value)}
+                placeholder="搜索剧名或剧情关键词"
+                aria-label="搜索剧集目录"
+                className="min-w-0 flex-1 bg-transparent text-base outline-none"
+              />
+              <i className="fa-solid fa-magnifying-glass" aria-hidden />
+            </label>
 
             <div className="mobile-df-panel">
-              <h3>搜索历史</h3>
+              <h3>试试这些关键词</h3>
               <div className="mobile-df-history-terms">
-                {["Coco分支", "作者推荐世界线", "沈知遥角色卡", "雨夜同学会"].map((term) => (
-                  <button key={term} type="button" onClick={() => setTip(`已搜索：${term}`)}>
+                {["雨夜", "短信", "世界模型", "沈知遥"].map((term) => (
+                  <button key={term} type="button" onClick={() => setSearchQuery(term)}>
                     {term}
                   </button>
                 ))}
@@ -535,7 +568,9 @@ export function MobileDreamFrameApp() {
             </div>
 
             <div className="mobile-df-list">
-              {stories.slice(0, 5).map((story, index) => (
+              <p role="status">找到 {searchResults.length} 部剧集</p>
+              {searchResults.length === 0 && <p>没有匹配的剧集，请更换关键词。</p>}
+              {searchResults.map(({ story, index }, resultIndex) => (
                 <button
                   key={story.id}
                   type="button"
@@ -545,7 +580,7 @@ export function MobileDreamFrameApp() {
                     go("feed");
                   }}
                 >
-                  <span className="rank">{index + 1}</span>
+                  <span className="rank">{resultIndex + 1}</span>
                   <span>
                     <strong>{story.title}</strong>
                     <small>{story.subtitle}</small>
@@ -559,7 +594,7 @@ export function MobileDreamFrameApp() {
 
         {tab === "history" && (
           <section className="mobile-df-scroll-screen">
-            <PageHead title="历史观看" pill="全部记录" onBack={() => go("feed")} />
+            <PageHead title="剧集预览" pill="推荐目录 · 非观看记录" onBack={() => go("feed")} />
             <div className="mobile-df-history-list">
               {stories.slice(0, 8).map((story, index) => (
                 <article key={story.id} className="mobile-df-history-row">
@@ -577,7 +612,7 @@ export function MobileDreamFrameApp() {
                       >
                         预览
                       </button>
-                      <Link href={withMobileReturnTo(lp(story.href))}>继续观看</Link>
+                      <Link href={withMobileReturnTo(lp(story.href))}>进入播放</Link>
                     </div>
                   </div>
                 </article>
@@ -588,19 +623,19 @@ export function MobileDreamFrameApp() {
 
         {tab === "messages" && (
           <section className="mobile-df-scroll-screen">
-            <PageHead title="消息" pill="分支引用" onBack={() => go("feed")} />
+            <PageHead title="消息" pill="示例展示 · 未接入实时通知" onBack={() => go("feed")} />
             <div className="mobile-df-list">
               <WorldItem
                 state="二创"
                 title="Coco 继续了你的分支"
-                text="她从“另一个自己”节点创建了公开世界线，你获得 +24 积分。"
-                meta={["刚刚", "可查看"]}
+                text="示例通知：展示他人续写分支时的消息样式，不代表实际积分入账。"
+                meta={["示例", "通知未接入"]}
               />
               <WorldItem
                 state="角色卡"
-                title="沈知遥被 18 个故事引用"
-                text="今日角色回流 +12，声音与视觉授权仍沿用原角色卡。"
-                meta={["收益 +12", "已结算"]}
+                title="角色卡引用通知示例"
+                text="角色引用和收益记录尚未接入；此处没有实际结算数据。"
+                meta={["示例", "未结算"]}
               />
               <WorldItem
                 state="系统"
@@ -618,8 +653,8 @@ export function MobileDreamFrameApp() {
             <div className="mobile-df-profile">
               <div className="mobile-df-avatar">Y</div>
               <div>
-                <h2>雨桐创作号</h2>
-                <p>玩家 / 创作者双身份 · 白名单内测</p>
+                <h2>我的 AIstory</h2>
+                <p>登录状态以下方账号入口为准</p>
               </div>
               <button type="button" onClick={toggleTheme} aria-label="切换白天夜晚模式">
                 <i className={`fa-solid ${theme === "night" ? "fa-sun" : "fa-moon"}`} />
@@ -632,24 +667,22 @@ export function MobileDreamFrameApp() {
                 label={t("home.ui.credits")}
                 value={creditSource === "unavailable" ? "未开通" : formatCredits(creditBalance, locale)}
               />
-              <StatPill label="今日收益" value="+36" />
-              <StatPill label="分支游玩" value="+24" />
-              <StatPill label="角色使用" value="+12" />
+              <StatPill label="今日收益" value="未接入" />
+              <StatPill label="分支游玩" value="未接入" />
+              <StatPill label="角色使用" value="未接入" />
             </div>
 
             <div className="mobile-df-panel">
               <h3>消耗记录</h3>
               <div className="mobile-df-ledger">
-                <span>新分支生成</span><b className="minus">-15</b>
-                <span>角色图缓存命中</span><b>0</b>
-                <span>高赞分支升级候选</span><b className="plus">+1</b>
+                <span>消耗明细尚未接入</span><b>暂无记录</b>
               </div>
             </div>
 
             <div className="mobile-df-panel">
-              <h3>好友与角色动态</h3>
+              <h3>好友与角色动态 · 示例</h3>
               {friendItems.map((item) => (
-                <button key={item.name} type="button" className="mobile-df-friend" onClick={() => setTip(`打开 ${item.name} 动态`)}>
+                <button key={item.name} type="button" className="mobile-df-friend" onClick={() => setTip(`${item.name} 为示例动态，尚未接入实时数据`)}>
                   <i>{item.name[0]}</i>
                   <span>
                     <strong>{item.name}</strong>
@@ -698,7 +731,7 @@ export function MobileDreamFrameApp() {
             onClick={() => go("history")}
           >
             <i className="fa-solid fa-clock-rotate-left" />
-            <span>历史</span>
+            <span>剧集</span>
           </button>
         </nav>
 

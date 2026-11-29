@@ -6,6 +6,7 @@ import {
   resolveAdminActor,
 } from "@/lib/admin/security";
 import { hasIndependentAdminPrincipalModeValue, independentAdminNavigationState,
+  inspectIndependentAdminPrincipalProductionGate,
   INDEPENDENT_ADMIN_PRINCIPAL_PRODUCTION_COOKIE } from
   "@/lib/admin/independentPrincipalServer";
 import { I18nProvider } from "@/lib/i18n/client";
@@ -45,6 +46,7 @@ export default async function AdminLoginPage({
           initialTranslations={translations}
         >
           <AdminLoginForm
+            independentAdminConfigured={inspectIndependentAdminPrincipalProductionGate().ready}
             localAdminAvailable={
               !hasIndependentAdminPrincipalModeValue()
               && isLocalAdminEnabled()

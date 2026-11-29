@@ -10,6 +10,11 @@ import {
   stepfunSynthesize,
 } from "./stepfun";
 import { bailianProvision, bailianSynthesize, isBailian } from "./bailian";
+import {
+  provisionLocalSharedVoice,
+  synthesizeLocalShared,
+} from "./localShared";
+import { isLocalSharedTtsConfig } from "../local-models/client";
 import { xiaomiProvision, xiaomiSynthesize } from "./xiaomi";
 
 // Re-export so /api/tts-provider, orchestrator, CharacterDesigner prompt, and
@@ -29,6 +34,7 @@ export {
  *  added. A PRESENT TtsConfig always maps to a concrete provider — `null`
  *  (no TTS configured) is the caller's responsibility to handle separately. */
 export function inferTtsProvider(cfg: TtsConfig): Exclude<TtsProvider, null> {
+  if (isLocalSharedTtsConfig(cfg)) return "local_shared";
   if (isBailian(cfg)) return "bailian";
   return isStepfun(cfg) ? "stepfun" : "xiaomi";
 }
@@ -47,6 +53,9 @@ export async function provisionVoice(
   salt?: string,
   opts?: ProvisionVoiceOptions,
 ): Promise<CharacterVoice> {
+  if (isLocalSharedTtsConfig(cfg)) {
+    return provisionLocalSharedVoice(cfg, description, salt, opts);
+  }
   if (isBailian(cfg)) return bailianProvision(cfg, description, opts?.voiceProfile);
   return isStepfun(cfg)
     ? stepfunProvision(cfg, description, salt, opts)
@@ -73,6 +82,9 @@ export async function synthesize(
     voice.provider,
     (voice as { model?: string }).model,
   );
+  if (voice.provider === "local_shared") {
+    return synthesizeLocalShared(cfg, voice, text, delivery, signal);
+  }
   if (voice.provider === "bailian") {
     return bailianSynthesize(cfg, voice, text, delivery, signal);
   }

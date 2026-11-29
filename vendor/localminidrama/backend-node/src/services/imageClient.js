@@ -10,6 +10,13 @@ const { loadConfig } = require('../config');
 const { postJSONWithTimeout } = require('./aiClient');
 const { flattenModelIds, pickModelId } = require('./modelId');
 const seedance2AssetGuards = require('../utils/seedance2AssetGuards');
+const localGpuImageClient = require('./localGpuImageClient');
+
+/** provider / api_protocol 是否显式选择本地 GPU 图片（local_gpu / comfyui） */
+function isLocalGpuProviderName(value) {
+  const v = String(value || '').trim().toLowerCase();
+  return v === 'local_gpu' || v === 'localgpu' || v === 'comfyui';
+}
 
 /** 图生 POST 使用 Node http(s)，默认 10 分钟，避免 undici fetch 大包体/慢链路下模糊失败 */
 const IMAGE_HTTP_TIMEOUT_MS = 600000;
@@ -168,6 +175,21 @@ function getModelFromConfig(config, preferredModel) {
   if (preferred && models.includes(preferred)) picked = preferred;
   else if (fallback && models.includes(fallback)) picked = fallback;
   return resolveDashScopeImageModel(config, picked);
+}
+
+/**
+ * Server-only strict path used by media-tools (opts.selectedConfig): the core has
+ * already resolved the exact config + model from the DB, so never fall back to
+ * another model and never silently remap. Browser-supplied config is never
+ * accepted: media-tools core always builds this object itself.
+ */
+function resolveSelectedImageModel(config, preferredModel) {
+  const wanted = String(pickModelId(preferredModel) || '').trim();
+  const models = flattenModelIds(config?.model).map((m) => String(m).trim());
+  if (!wanted || !models.includes(wanted)) {
+    throw new Error('已选择的图片模型不在指定配置中；已拒绝静默替换');
+  }
+  return wanted;
 }
 
 // 通义万象 size：格式 "宽*高"，总像素须在 589824(768*768)～1638400(1280*1280) 之间
@@ -1453,11 +1475,42 @@ async function callImageApi(db, log, opts) {
     user_negative_prompt,
   } = opts;
   const preferredProvider = preferred_provider ?? opts.preferredProvider;
-  const config = getDefaultImageConfig(db, preferredModel, preferredProvider, imageServiceType);
-  if (!config) {
-    throw new Error('未配置图片模型，请在「AI 配置」中添加 image 类型且已启用的配置');
+  // 仅 server-only：media-tools core 严格解析后再传入；浏览器永远不能传 config 原对象。
+  const selectedConfig = opts.selectedConfig && typeof opts.selectedConfig === 'object' ? opts.selectedConfig : null;
+  let config;
+  if (selectedConfig) {
+    config = selectedConfig;
+  } else {
+    config = getDefaultImageConfig(db, preferredModel, preferredProvider, imageServiceType);
+    if (!config) {
+      throw new Error('未配置图片模型，请在「AI 配置」中添加 image 类型且已启用的配置');
+    }
+    // ── 本地 GPU（local_gpu / comfyui）显式选择逻辑 ─────────────────────────
+    // 仅调整 local 相关的明确选择：getDefaultImageConfig 有跨 provider 兜底，
+    // 显式选择本地时若兜底到外部配置，或显式选择外部却被本地默认配置接管，都必须明确报错，
+    // 不允许静默替换；外部旧链（未涉及 local 时）行为保持不变。
+    const explicitProviderForLocal = String(preferredProvider || '').trim();
+    const explicitLocalProvider = isLocalGpuProviderName(explicitProviderForLocal);
+    const selectedLocalConfig = isLocalGpuProviderName(config.provider) || isLocalGpuProviderName(config.api_protocol);
+    if (explicitLocalProvider && !selectedLocalConfig) {
+      throw new Error('已选择本地 GPU 图片模型，但未找到匹配的 local_gpu/comfyui 配置；已拒绝回退到外部供应商');
+    }
+    if (!explicitLocalProvider && explicitProviderForLocal && selectedLocalConfig) {
+      throw new Error('已显式选择外部图片供应商，但当前匹配到本地 GPU 配置；已拒绝由本地配置静默替换外部选择');
+    }
+    // 任何显式 model 命中本地配置时，都必须是该配置 model 列表里声明过的值；
+    // 不再区分是否显式传了 local provider，避免 explicit local + 错误 model 被静默替换。
+    if (selectedLocalConfig && preferredModel != null && String(preferredModel).trim()) {
+      const configuredModels = flattenModelIds(config.model);
+      const wantedModel = String(pickModelId(preferredModel) || preferredModel).trim();
+      if (!configuredModels.map((m) => String(m).trim()).includes(wantedModel)) {
+        throw new Error('已显式选择本地 GPU 模型，但该模型不在匹配的本地配置中；已拒绝静默替换为其它本地模型');
+      }
+    }
   }
-  const model = getModelFromConfig(config, preferredModel);
+  const model = selectedConfig
+    ? resolveSelectedImageModel(config, preferredModel)
+    : getModelFromConfig(config, preferredModel);
   const provider = (config.provider || '').toLowerCase();
   // api_protocol 显式指定接口规范，优先级高于 provider 推断；未设置时按 provider 自动判断
   const protocol = (config.api_protocol || '').toLowerCase() || inferProtocol(provider, model);
@@ -1501,6 +1554,27 @@ async function callImageApi(db, log, opts) {
   const autoNegativePrompt = (refCountForNeg > 1 || isVolcOrSeedream) ? ANTI_SPLIT_NEGATIVE_PROMPT : '';
   const userNegFragment = (user_negative_prompt && String(user_negative_prompt).trim()) || '';
   const mergedNegativePrompt = mergeNegativePromptFragments(autoNegativePrompt, userNegFragment);
+
+  // ── 本地 GPU 图片（local_gpu / comfyui）：在 generic 外部 POST 分支前接入 ──
+  // 不伪装 OpenAI 协议；成功返回 data URL 由现有 uploadService 保存回填，失败 throw 可读 error。
+  if (isLocalGpuProviderName(provider) || isLocalGpuProviderName(config.api_protocol)) {
+    log.info('[图生] 路由到本地 GPU 图片适配器', {
+      image_gen_id,
+      provider,
+      imageServiceType,
+      ref_count: Array.isArray(opts.reference_image_urls) ? opts.reference_image_urls.length : 0,
+    });
+    return localGpuImageClient.generateImage({
+      config,
+      model,
+      prompt: prompt || '',
+      negativePrompt: userNegFragment || (typeof opts.negative_prompt === 'string' ? opts.negative_prompt.trim() : ''),
+      size,
+      image_gen_id,
+      reference_image_urls: opts.reference_image_urls,
+      log,
+    });
+  }
 
   if (protocol === 'dashscope') {
     return callDashScopeImageApi(config, log, {
@@ -1664,6 +1738,18 @@ async function callImageApi(db, log, opts) {
  * 创建 image_generation 记录并异步调用 API，完成后更新记录与角色 image_url。
  * 与场景图一致：创建 task 并写入 task_id，便于前端轮询 /tasks/:task_id 获知完成或报错。
  */
+function isLatestAssetGeneration(db, column, assetId, generationId) {
+  if (assetId == null) return false;
+  try {
+    const latest = db.prepare(`SELECT id FROM image_generations WHERE ${column} = ? ORDER BY id DESC LIMIT 1`).get(assetId);
+    return !latest || Number(latest.id) === Number(generationId);
+  } catch (error) {
+    // Historical schemas without asset columns retain their old write behavior.
+    if (/no such column/i.test(String(error && error.message))) return true;
+    throw error;
+  }
+}
+
 function createAndGenerateImage(db, log, opts) {
   const {
     drama_id,
@@ -1677,6 +1763,23 @@ function createAndGenerateImage(db, log, opts) {
     provider,
     user_negative_prompt,
   } = opts;
+  // opts.provider 是历史记录标记（如 'openai'），不是 preferred_provider。
+  // 仅当默认解析到本地 GPU 配置时，才把真实选中的 provider/model 写入记录并原样传给异步调用；
+  // 外部供应商路径保持原行为不变，用户显式传入的 model 也不被静默替换。
+  let recordProvider = provider || 'openai';
+  let recordModel = model || null;
+  let asyncPreferredProvider;
+  let asyncModel = model;
+  try {
+    const resolvedConfig = getDefaultImageConfig(db, model, undefined, opts.imageServiceType);
+    if (resolvedConfig && (isLocalGpuProviderName(resolvedConfig.provider) || isLocalGpuProviderName(resolvedConfig.api_protocol))) {
+      recordProvider = resolvedConfig.provider || 'local_gpu';
+      const explicitModel = model != null && String(model).trim() ? String(model).trim() : '';
+      recordModel = explicitModel || getModelFromConfig(resolvedConfig, model);
+      asyncPreferredProvider = recordProvider;
+      asyncModel = recordModel;
+    }
+  } catch (_) {}
   const negRow = (user_negative_prompt && String(user_negative_prompt).trim()) || null;
   const now = new Date().toISOString();
   const dramaIdNum = Number(drama_id) || 0;
@@ -1699,10 +1802,10 @@ function createAndGenerateImage(db, log, opts) {
       dramaIdNum,
       charIdNum,
       sceneIdNum,
-      provider || 'openai',
+      recordProvider,
       prompt || '',
       negRow,
-      model || null,
+      recordModel,
       size || null,
       quality || null,
       taskId,
@@ -1715,7 +1818,7 @@ function createAndGenerateImage(db, log, opts) {
       const info = db.prepare(
         `INSERT INTO image_generations (drama_id, provider, prompt, model, size, quality, status, task_id, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`
-      ).run(dramaIdNum, provider || 'openai', prompt || '', model || null, size || null, quality || null, taskId, now, now);
+      ).run(dramaIdNum, recordProvider, prompt || '', recordModel, size || null, quality || null, taskId, now, now);
       imageGenId = info.lastInsertRowid;
     } else {
       throw e;
@@ -1727,7 +1830,8 @@ function createAndGenerateImage(db, log, opts) {
       db.prepare('UPDATE image_generations SET status = ? WHERE id = ?').run('processing', imageGenId);
       const result = await callImageApi(db, log, {
         prompt,
-        model,
+        model: asyncModel,
+        preferred_provider: asyncPreferredProvider,
         size,
         quality,
         drama_id: drama_id,
@@ -1742,12 +1846,12 @@ function createAndGenerateImage(db, log, opts) {
           'UPDATE image_generations SET status = ?, error_msg = ?, updated_at = ? WHERE id = ?'
         ).run('failed', result.error, now2, imageGenId);
         taskService.updateTaskError(db, taskId, result.error);
-        if (charIdNum != null) {
+        if (charIdNum != null && isLatestAssetGeneration(db, 'character_id', charIdNum, imageGenId)) {
           try {
             db.prepare('UPDATE characters SET error_msg = ?, updated_at = ? WHERE id = ?').run(result.error, now2, charIdNum);
           } catch (_) {}
         }
-        if (sceneIdNum != null) {
+        if (sceneIdNum != null && isLatestAssetGeneration(db, 'scene_id', sceneIdNum, imageGenId)) {
           try {
             db.prepare('UPDATE scenes SET error_msg = ?, updated_at = ? WHERE id = ?').run(result.error, now2, sceneIdNum);
           } catch (_) {}
@@ -1773,6 +1877,12 @@ function createAndGenerateImage(db, log, opts) {
           projectSubdir
         );
       } catch (_) {}
+      if (asyncPreferredProvider) {
+        if (!localPath || typeof localPath !== 'string') throw new Error('本地 GPU 图片已生成，但保存失败，请检查本地存储');
+        const safePath = localPath.replace(/\\/g, '/').replace(/^\/+/, '');
+        if (safePath.split('/').some(part => part === '..') || /^[a-z]+:/i.test(safePath)) throw new Error('本地 GPU 图片保存路径无效');
+        result.image_url = '/static/' + safePath.split('/').map(encodeURIComponent).join('/');
+      }
       // 兼容旧库无 completed_at：先试完整 UPDATE，失败则只更新必有列
       try {
         db.prepare(
@@ -1788,7 +1898,7 @@ function createAndGenerateImage(db, log, opts) {
         }
       }
       taskService.updateTaskResult(db, taskId, { image_generation_id: imageGenId, image_url: result.image_url, local_path: localPath, status: 'completed' });
-      if (charIdNum != null) {
+      if (charIdNum != null && isLatestAssetGeneration(db, 'character_id', charIdNum, imageGenId)) {
         try {
           // 旧图追加到 extra_images，与上传逻辑保持一致
           const oldChar = db
@@ -1820,7 +1930,7 @@ function createAndGenerateImage(db, log, opts) {
         }
         log.info('Character image updated', { character_id: charIdNum, image_url: result.image_url, local_path: localPath });
       }
-      if (sceneIdNum != null) {
+      if (sceneIdNum != null && isLatestAssetGeneration(db, 'scene_id', sceneIdNum, imageGenId)) {
         try {
           // 旧图追加到 extra_images，与上传逻辑保持一致
           const oldScene = db.prepare('SELECT local_path, image_url, extra_images FROM scenes WHERE id = ?').get(sceneIdNum);
@@ -1846,6 +1956,12 @@ function createAndGenerateImage(db, log, opts) {
         }
         log.info('Scene image updated', { scene_id: sceneIdNum, image_url: result.image_url, local_path: localPath });
       }
+      // A later successful render supersedes the previous failed attempt for
+      // this asset. Keep old failed job rows for audit, clear only the current
+      // character/scene error shown in the editor.
+      db.prepare('UPDATE image_generations SET error_msg = NULL WHERE id = ?').run(imageGenId);
+      if (charIdNum != null && isLatestAssetGeneration(db, 'character_id', charIdNum, imageGenId)) db.prepare('UPDATE characters SET error_msg = NULL WHERE id = ?').run(charIdNum);
+      if (sceneIdNum != null && isLatestAssetGeneration(db, 'scene_id', sceneIdNum, imageGenId)) db.prepare('UPDATE scenes SET error_msg = NULL WHERE id = ?').run(sceneIdNum);
       log.info('Image generation completed', { image_gen_id: imageGenId, local_path: localPath });
     } catch (err) {
       const now2 = new Date().toISOString();
@@ -1862,12 +1978,12 @@ function createAndGenerateImage(db, log, opts) {
       } catch (e) {
         log.error('Image generation: failed to update task status', { task_id: taskId, error: e.message });
       }
-      if (charIdNum != null) {
+      if (charIdNum != null && isLatestAssetGeneration(db, 'character_id', charIdNum, imageGenId)) {
         try {
           db.prepare('UPDATE characters SET error_msg = ?, updated_at = ? WHERE id = ?').run(errMsg, now2, charIdNum);
         } catch (_) {}
       }
-      if (sceneIdNum != null) {
+      if (sceneIdNum != null && isLatestAssetGeneration(db, 'scene_id', sceneIdNum, imageGenId)) {
         try {
           db.prepare('UPDATE scenes SET error_msg = ?, updated_at = ? WHERE id = ?').run(errMsg, now2, sceneIdNum);
         } catch (_) {}
@@ -1961,6 +2077,7 @@ function refListHasCanonical(list, ref) {
 module.exports = {
   getDefaultImageConfig,
   callImageApi,
+  resolveSelectedImageModel,
   createAndGenerateImage,
   resolveAssetUserNegativeForApi,
   getStoryboardReferenceLimits,
@@ -1977,4 +2094,5 @@ module.exports = {
   deleteProxyCache,
   isProxyUrlAlive,
   setProxyCache,
+  _internals: { isLatestAssetGeneration },
 };

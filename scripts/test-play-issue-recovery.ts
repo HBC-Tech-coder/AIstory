@@ -186,7 +186,7 @@ check("A2: paused auth screen offers reopen login + home controls", () => {
   // The paused screen must not hardcode a home href: it resolves the link from
   // the search params through the pure, allowlist-only safe-return helper.
   assert.ok(page.includes("resolveSafeReturn({"));
-  assert.ok(page.includes('returnTo: params.get("returnTo")'));
+  assert.match(page, /returnTo: params\??\.get\("returnTo"\)/);
   assert.ok(page.includes('homeHref: lp("/")'));
   assert.ok(page.includes('mobileHref: lp("/mobile")'));
 

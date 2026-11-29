@@ -214,6 +214,73 @@ export async function uploadComfyUIImage(
   };
 }
 
+/**
+ * Comfy's /upload/image endpoint also stores video bytes for VHS_LoadVideo.
+ * The caller must validate the complete video with ffprobe and own the source
+ * project before calling this transport primitive. A failed/unknown POST is
+ * never retried, because the input file may already have been written.
+ */
+export async function uploadComfyUIVideo(
+  config: ComfyUIProviderConfig,
+  input: {
+    bytes: Uint8Array;
+    filename: string;
+    subfolder: string;
+  },
+  fetcher: typeof fetch = fetch,
+): Promise<{ name: string; subfolder: string; type: "input" }> {
+  if (
+    input.bytes.byteLength < 12 ||
+    input.bytes.byteLength > 128 * 1024 * 1024 ||
+    String.fromCharCode(...input.bytes.subarray(4, 8)) !== "ftyp"
+  ) {
+    throw new Error("SCAIL2 reference must be an MP4 under 128 MB.");
+  }
+  const filename = safeName(input.filename, "video filename");
+  if (!/^[a-f0-9-]{20,80}\.mp4$/i.test(filename)) {
+    throw new Error("SCAIL2 video filename must be server-generated.");
+  }
+  const subfolder = safeSubfolder(input.subfolder);
+  if (!subfolder || !/^aistory(?:-[a-z0-9-]+)?$/i.test(subfolder)) {
+    throw new Error("SCAIL2 video subfolder is invalid.");
+  }
+  const copy = new Uint8Array(input.bytes.byteLength);
+  copy.set(input.bytes);
+  const form = new FormData();
+  form.set("image", new File([copy], filename, { type: "video/mp4" }));
+  form.set("subfolder", subfolder);
+  form.set("type", "input");
+  form.set("overwrite", "false");
+  const response = await requestComfyUI(
+    config,
+    "/upload/image",
+    { method: "POST", body: form },
+    fetcher,
+    { attempts: 1, retryMode: "none" },
+  );
+  if (!response.ok) {
+    throw new Error(`ComfyUI video upload rejected: HTTP ${response.status}`);
+  }
+  const result = (await response.json()) as {
+    name?: unknown;
+    subfolder?: unknown;
+    type?: unknown;
+  };
+  if (
+    typeof result.name !== "string" ||
+    typeof result.subfolder !== "string" ||
+    result.type !== "input"
+  ) {
+    throw new Error("ComfyUI video upload returned an invalid reference.");
+  }
+  const uploadedName = safeName(result.name, "uploaded video filename");
+  const uploadedSubfolder = safeSubfolder(result.subfolder);
+  if (!uploadedName.endsWith(".mp4") || uploadedSubfolder !== subfolder) {
+    throw new Error("ComfyUI video upload returned an unexpected reference.");
+  }
+  return { name: uploadedName, subfolder: uploadedSubfolder, type: "input" };
+}
+
 export async function getComfyUIHistory(
   config: ComfyUIProviderConfig,
   promptId: string,
@@ -301,6 +368,35 @@ export async function getComfyUIQueue(
   };
 }
 
+/** Release idle SCAIL model cache before SeedVR2 uses the same GPU. Never interrupt work. */
+export async function releaseIdleScail2ModelCache(
+  generator: ComfyUIProviderConfig,
+  restoration: ComfyUIProviderConfig,
+  fetcher: typeof fetch = fetch,
+): Promise<void> {
+  const readEmptyQueue = async (config: ComfyUIProviderConfig): Promise<void> => {
+    const response = await requestComfyUI(config, "/queue", {
+      method: "GET", signal: AbortSignal.timeout(5_000),
+    }, fetcher, { attempts: 1, retryMode: "none" });
+    if (!response.ok) throw new Error("ComfyUI queue is unavailable.");
+    const body = await response.json() as Record<string, unknown>;
+    if (!Array.isArray(body.queue_running) || !Array.isArray(body.queue_pending) ||
+      body.queue_running.length !== 0 || body.queue_pending.length !== 0) {
+      throw new Error("SCAIL2 or SeedVR2 already has queued or running work.");
+    }
+  };
+  await readEmptyQueue(generator);
+  await readEmptyQueue(restoration);
+  const freed = await requestComfyUI(generator, "/free", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ unload_models: true, free_memory: true }),
+    signal: AbortSignal.timeout(10_000),
+  }, fetcher, { attempts: 1, retryMode: "none" });
+  if (!freed.ok) throw new Error("SCAIL2 idle model cache could not be released.");
+  await readEmptyQueue(generator);
+  await readEmptyQueue(restoration);
+}
+
 export async function cancelComfyUIJob(
   config: ComfyUIProviderConfig,
   promptId: string,
@@ -330,9 +426,13 @@ export async function cancelComfyUIJob(
     const response = await requestComfyUI(
       config,
       "/interrupt",
-      { method: "POST" },
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ prompt_id: id }),
+      },
       fetcher,
-      { attempts: 1 },
+      { attempts: 1, retryMode: "none" },
     );
     if (!response.ok) {
       throw new Error(`ComfyUI interrupt failed: HTTP ${response.status}`);

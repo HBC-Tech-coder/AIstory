@@ -24,6 +24,8 @@ const sceneModelMapRoutes = require('./sceneModelMap');
 
 function setupRouter(cfg, db, log) {
   const r = express.Router();
+  const { createMediaToolsRouter } = require('./mediaTools');
+  r.use('/media-tools', createMediaToolsRouter({ db, cfg, log }));
   const drama = dramaRoutes(db, cfg, log);
   const task = taskRoutes(db, log);
   const settings = settingsRoutes(db, cfg, log);

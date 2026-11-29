@@ -1,5 +1,19 @@
 import { defineStore } from 'pinia'
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
+import {
+  readStoredVideoResolution,
+  persistVideoResolution,
+  normalizeVideoResolution,
+} from '../utils/videoResolution'
+
+/** localStorage 在 SSR/隐私模式/被禁用时可能抛异常，统一 try/catch */
+function getLocalStorage() {
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage : null
+  } catch (_) {
+    return null
+  }
+}
 
 function episodeVideoKey(dramaId, episodeId) {
   if (dramaId == null || episodeId == null) return null
@@ -11,7 +25,14 @@ export const useFilmStore = defineStore('film', () => {
   const currentEpisode = ref(null)
   const storyInput = ref('')
   const scriptContent = ref('')
-  const videoResolution = ref('480p')
+  const videoResolution = ref(readStoredVideoResolution(getLocalStorage()))
+  watch(videoResolution, (v) => {
+    persistVideoResolution(getLocalStorage(), v)
+  })
+  /** 仅接受 480p/720p/1080p/2k/4k，非法值回退默认 480p */
+  function setVideoResolution(v) {
+    videoResolution.value = normalizeVideoResolution(v)
+  }
   /** 按 dramaId:episodeId 存储合成视频进度与状态 */
   const videoStateByKey = ref({})
 
@@ -125,6 +146,7 @@ export const useFilmStore = defineStore('film', () => {
     setScriptContent,
     setVideoProgress,
     setVideoStatus,
+    setVideoResolution,
     getVideoStatus,
     reset,
   }

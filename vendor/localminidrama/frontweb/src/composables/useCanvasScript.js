@@ -29,20 +29,17 @@ export function scriptNodeId(episodeId) {
   return `script:${episodeId}`
 }
 
-function buildEpisodesPayload(drama, episodeId, patch) {
-  return (drama?.episodes || []).map((ep, i) => {
-    const base = {
-      episode_number: ep.episode_number ?? i + 1,
-      title: ep.title || `第${ep.episode_number ?? i + 1}集`,
-      script_content: ep.script_content || '',
-      description: ep.description ?? null,
-      duration: ep.duration ?? 0,
-    }
-    if (Number(ep.id) === Number(episodeId)) {
-      return { ...base, ...patch }
-    }
-    return base
-  })
+/** 单集保存只提交当前分集的目标字段，绝不再回传完整列表覆盖其它分集。 */
+function buildEpisodesPayload(drama, episodeId, patch = {}) {
+  const target = (drama?.episodes || []).find((ep) => Number(ep.id) === Number(episodeId))
+  if (!target) throw new Error('未找到当前分集')
+  const payload = {
+    id: target.id,
+    script_content: patch.script_content ?? '',
+  }
+  // 空标题不发送，避免后端把已有标题覆盖为空字符串。
+  if (patch.title) payload.title = patch.title
+  return [payload]
 }
 
 /** 画布：剧本编辑 + 从剧本提取角色/场景/道具 */

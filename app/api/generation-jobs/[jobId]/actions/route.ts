@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 
 import { getGenerationJobScheduler } from "@/lib/generation-jobs/server";
+import { getStoredGenerationJob } from "@/lib/generation-jobs/store";
 import { assertTrustedLoopbackMutation } from "@/lib/security/localMutation";
 
 export const runtime = "nodejs";
@@ -12,6 +13,10 @@ export async function POST(
   try {
     assertTrustedLoopbackMutation(request);
     const { jobId } = await context.params;
+    const stored = await getStoredGenerationJob(jobId);
+    if (stored?.provider === "comfyui" && stored.input.scail2) {
+      return NextResponse.json({ error: "Not found" }, { status: 404 });
+    }
     const body = (await request.json()) as { action?: unknown };
     const scheduler = getGenerationJobScheduler();
     const job = body.action === "cancel"

@@ -1,10 +1,12 @@
 import OpenAI from "openai";
+import { runtimeTransport } from "./runtimeTransport";
 import type { ChatStreamResult, ChatStreamUsage, ProviderConfig } from "@infiplot/types";
 import {
   beginPlatformTextRequest,
   type PlatformTextRequestPlan,
 } from "../billing/platformCostEnvelope";
 import { normalizeBaseUrl } from "./normalizeUrl";
+import { createLocalSharedChatFetch } from "../local-models/client";
 
 export type ChatMessage = {
   role: "system" | "user" | "assistant";
@@ -105,16 +107,25 @@ function makeClient(
   config: ProviderConfig,
   allowServerProxyFallback = true,
 ): OpenAI {
+  // Shared same-origin configs are intercepted BEFORE any generic OpenAI URL
+  // handling or CORS fallback. The SDK still builds
+  // `<fixed>/chat/completions`; the custom fetch maps it back to the exact
+  // fixed endpoint, strips credentials and preserves SSE + AbortSignal.
+  // A marked shared request that fails must surface the failure, never reroute
+  // through /api/llm/user-proxy or an external host.
+  const localSharedFetch = createLocalSharedChatFetch(config, "text");
   return new OpenAI({
     apiKey: config.apiKey,
     baseURL: normalizeBaseUrl(config.baseUrl, "openai_compatible"),
     maxRetries: 0,
     dangerouslyAllowBrowser: true,
+    ...(runtimeTransport(config)?.chatFetch ? { fetch: runtimeTransport(config)!.chatFetch } : {}),
     ...(typeof window !== "undefined"
       ? {
-          fetch: allowServerProxyFallback
-            ? makeCorsAwareFetch(config)
-            : globalThis.fetch,
+          fetch: localSharedFetch
+            ?? (allowServerProxyFallback
+              ? makeCorsAwareFetch(config)
+              : globalThis.fetch),
         }
       : {}),
   });

@@ -287,6 +287,30 @@ const trusted = new Request("http://127.0.0.1:4200/api/generation-jobs", {
 assert.equal(isTrustedLoopbackMutationRequest(trusted), true);
 assert.equal(
   isTrustedLoopbackMutationRequest(
+    new Request("https://127.0.0.1:4312/api/generation-jobs", {
+      method: "POST",
+      headers: {
+        host: "localhost:4312",
+        origin: "https://localhost:4312",
+      },
+    }),
+  ),
+  true,
+);
+assert.equal(
+  isTrustedLoopbackMutationRequest(
+    new Request("https://127.0.0.1:4313/api/generation-jobs", {
+      method: "POST",
+      headers: {
+        host: "localhost:4312",
+        origin: "https://localhost:4312",
+      },
+    }),
+  ),
+  false,
+);
+assert.equal(
+  isTrustedLoopbackMutationRequest(
     new Request("http://192.168.1.10:4200/api/generation-jobs", {
       method: "POST",
       headers: {

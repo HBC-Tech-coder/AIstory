@@ -569,6 +569,7 @@
                       <img v-if="hasAssetImage(char)" :src="assetImageUrl(char)" class="cover-img" alt="" />
                       <div v-else-if="char.error_msg || char.errorMsg" class="cover-placeholder error" :title="char.error_msg || char.errorMsg">{{ char.error_msg || char.errorMsg }}</div>
                       <div v-else class="cover-placeholder">暂无图</div>
+                      <div v-if="hasAssetImage(char) && (char.error_msg || char.errorMsg)" class="asset-cover-error-badge" :title="char.error_msg || char.errorMsg">本次生成未成功；显示已有图片</div>
                       <div v-if="dragOverResourceKey === 'char-' + char.id" class="asset-cover-drop-hint">松开上传</div>
                     </div>
                     <!-- 额外参考图条 -->
@@ -1577,7 +1578,12 @@
               <el-option label="480p" value="480p" />
               <el-option label="720p" value="720p" />
               <el-option label="1080p" value="1080p" />
+              <el-option label="2K（2560×1440，横屏；其他画幅按比例）" value="2k" />
+              <el-option label="4K（原生，横屏 3840×2160）" value="4k" />
             </el-select>
+            <div class="resolution-hint" style="margin-top: 4px; font-size: 12px; color: #909399; line-height: 1.5;">
+              选择2K或4K时，本次使用Seedance 2.0标准版。2K由4K缩小；已有视频需重新生成。4K采用HEVC，部分浏览器需下载后播放。
+            </div>
           </el-form-item>
           <!--
           <el-form-item label="配乐">
@@ -2656,6 +2662,7 @@ import { propLibraryAPI } from '@/api/propLibrary'
 import { generationSettingsAPI } from '@/api/prompts'
 import { parseScriptIntoEpisodes, episodesListToPlainScript } from '@/utils/scriptEpisodes'
 import { canUseUniversalOmniVideoApi } from '@/utils/videoOmniSupport'
+import { mapPipelineError, isNonRetryablePipelineError, buildPipelineOutcome, evaluateStageOutcome, assessShotVideoReadiness } from '@/utils/pipelineOutcome'
 import { exportStoryboardSheet } from '@/utils/exportStoryboardSheet'
 import StylePickerButton from '@/components/StylePickerButton.vue'
 import AIConfigContent from '@/components/AIConfigContent.vue'
@@ -2837,6 +2844,8 @@ const videoErrorMsg = ref('')
 const pipelineRunning = ref(false)
 const pipelinePaused = ref(false)
 const pipelineAbortRequested = ref(false)
+// 仅为“当前正在执行的全流程”生效；手动生成复用同一 poll 辅助函数时不得继承旧的取消状态。
+let pipelineAbortScopeActive = false
 const pipelineErrorLog = ref([])
 const pipelineCurrentStep = ref('')
 const pipelineStepIndex = ref(0)    // 当前步骤序号（1-based）
@@ -2864,11 +2873,12 @@ async function loadPipelineConcurrency() {
  * @param {number} concurrency - 最大并发数
  * @param {Function} fn - async (item, index) => void，内部可 throw 或 return {paused}
  * @param {{ getLabel?: (item) => string }} options
- * @returns {Promise<{paused: boolean}>}
+ * @returns {Promise<{paused: boolean, failures: Array<{index:number,label:string|null,error:string}>}>}
  */
 async function runConcurrently(items, concurrency, fn, options = {}) {
   let index = 0
   let anyPaused = false
+  const failures = []
   const getLabel = options.getLabel || (() => null)
 
   async function worker() {
@@ -2883,6 +2893,13 @@ async function runConcurrently(items, concurrency, fn, options = {}) {
           anyPaused = true
           return
         }
+        if (result && typeof result === 'object' && (result.failed === true || result.ok === false)) {
+          failures.push({ index: i, label, error: result.error || '步骤未完成' })
+        }
+      } catch (e) {
+        // 取消必须立刻向上传播，不能当作可重试错误吞掉。
+        if (e && e.pipelineAborted) throw e
+        failures.push({ index: i, label, error: (e && e.message) || String(e) })
       } finally {
         if (label) pipelineActiveTasks.delete(label)
       }
@@ -2890,8 +2907,8 @@ async function runConcurrently(items, concurrency, fn, options = {}) {
   }
 
   const workers = Array.from({ length: Math.min(concurrency, items.length) }, () => worker())
-  await Promise.allSettled(workers)
-  return { paused: anyPaused }
+  await Promise.all(workers)
+  return { paused: anyPaused, failures }
 }
 // ── Composable: Characters ────────────────────────────
 const {
@@ -4875,6 +4892,31 @@ function updateStoryboardDialogue(sbId) {
 async function saveScriptToBackend(content) {
   const trimmed = (content ?? '').toString().trim()
   if (!trimmed) return
+  const existingDramaId = store.dramaId
+  const currentEpisode = store.currentEpisode
+  // 普通「保存剧本」只更新当前分集：必须在章节解析之前，避免正文里的「第N集/章」
+  // 把整个项目误拆/误写。显式批量导入走 onBatchImportEpisodes / onImportNovel。
+  if (existingDramaId && currentEpisode?.id) {
+    savedCurrentEpisodeNumber.value = currentEpisode.episode_number ?? 1
+    const target = { id: currentEpisode.id, script_content: trimmed }
+    const targetTitle = (scriptTitle.value || '').trim()
+    if (targetTitle) target.title = targetTitle
+    await dramaAPI.saveEpisodes(existingDramaId, [target])
+    if (storyInput.value?.trim()) {
+      await dramaAPI.saveOutline(existingDramaId, {
+        summary: storyInput.value.trim(),
+        genre: storyType.value || undefined,
+        style: generationStyle.value || undefined,
+        metadata: {
+          ...projectStylePromptMetadata(),
+          story_style: storyStyle.value || undefined,
+          aspect_ratio: projectAspectRatio.value || '16:9',
+        },
+      }).catch(() => {})
+    }
+    await loadDrama()
+    return { created: false }
+  }
   const parsed = parseScriptIntoEpisodes(trimmed)
   const multiFromMarkers = parsed.split && parsed.episodes.length >= 2
   const toPayload = (list) =>
@@ -4945,26 +4987,22 @@ async function saveScriptToBackend(content) {
   }
   const episodes = store.drama?.episodes || []
   savedCurrentEpisodeNumber.value = curEp?.episode_number ?? 1
-  const updated = episodes.map((ep, i) => {
-    const num = ep.episode_number ?? i + 1
-    const isCurrent = curEp && Number(ep.id) === Number(curEp.id)
-    const first = parsed.episodes[0]
-    const singleBody = first?.script_content ?? trimmed
-    const singleTitle = first?.title && String(first.title).trim()
-    return {
-      episode_number: num,
-      title: isCurrent
-        ? scriptTitle.value || singleTitle || '第' + num + '集'
-        : ep.title || '',
-      script_content: isCurrent ? (parsed.episodes.length === 1 && singleTitle ? singleBody : trimmed) : (ep.script_content || ''),
-      description: ep.description,
-      duration: ep.duration,
-    }
-  })
-  if (updated.length === 0) {
-    updated.push({ episode_number: 1, title: scriptTitle.value || '第1集', script_content: trimmed })
+  const first = parsed.episodes[0]
+  const singleTitle = first?.title && String(first.title).trim()
+  if (episodes.length === 0) {
+    await dramaAPI.saveEpisodes(dramaId, [{
+      episode_number: 1,
+      title: scriptTitle.value || singleTitle || '第1集',
+      script_content: trimmed,
+    }])
+  } else {
+    // 没有显式当前分集时也只更新一集，绝不回传完整列表覆盖其它分集。
+    const target = episodes[0]
+    const targetPayload = { id: target.id, script_content: trimmed }
+    const targetTitle = (scriptTitle.value || singleTitle || '').trim()
+    if (targetTitle) targetPayload.title = targetTitle
+    await dramaAPI.saveEpisodes(dramaId, [targetPayload])
   }
-  await dramaAPI.saveEpisodes(dramaId, updated)
   if (storyInput.value?.trim()) {
     await dramaAPI.saveOutline(dramaId, {
       summary: storyInput.value.trim(),
@@ -5272,29 +5310,23 @@ async function onGenerateScript() {
 
 async function onAddEpisode() {
   if (!store.dramaId) return
-  const list = store.drama?.episodes || []
-  const nextNum = list.length > 0
-    ? Math.max(...list.map((e) => Number(e.episode_number) || 0), 0) + 1
-    : 1
-  const updated = list.map((ep, i) => ({
-    episode_number: ep.episode_number ?? i + 1,
-    title: ep.title || '第' + (ep.episode_number ?? i + 1) + '集',
-    script_content: ep.script_content || '',
-    description: ep.description,
-    duration: ep.duration
-  }))
-  updated.push({
-    episode_number: nextNum,
-    title: '第' + nextNum + '集',
-    script_content: '',
-    description: null,
-    duration: 0
-  })
   try {
-    await dramaAPI.saveEpisodes(store.dramaId, updated)
-    savedCurrentEpisodeNumber.value = nextNum
+    // 追加模式：编号由后端分配，前端不再用可能过期的 nextNum 参与写入。
+    const res = await dramaAPI.appendEpisodes(store.dramaId, [{
+      title: '',
+      script_content: '',
+      description: null,
+      duration: 0
+    }])
+    const created = res?.episodes?.[0]
+    if (!created?.id) throw new Error('后端未返回新增分集')
+    const label = '第' + created.episode_number + '集'
+    // 自动标题使用后端实际编号，按实际 id 定向更新（不影响其它分集）。
+    await dramaAPI.saveEpisodes(store.dramaId, [{ id: created.id, title: label }])
+    selectedEpisodeId.value = created.id
+    savedCurrentEpisodeNumber.value = created.episode_number
     await loadDrama()
-    ElMessage.success('已添加第' + nextNum + '集')
+    ElMessage.success('已添加' + label)
   } catch (e) {
     ElMessage.error(e.message || '添加失败')
   }
@@ -7131,13 +7163,18 @@ async function onGenerateVideo() {
   }
 }
 
-/** 无 task_id 时轮询刷新直到资源出现图片或超时（用于角色/道具/场景图生成） */
+/** 无 task_id 时轮询刷新直到资源出现图片或超时（用于角色/道具/场景图生成）。
+ * 返回 true 表示检测到图片；false 表示轮询耗尽仍未出现（调用方必须视为失败）。
+ */
 async function pollUntilResourceHasImage(checker, maxAttempts = 20, intervalMs = 3000) {
   for (let i = 0; i < maxAttempts; i++) {
+    if (pipelineAbortScopeActive && pipelineAbortRequested.value) throw Object.assign(new Error('全流程已取消'), { pipelineAborted: true })
     await new Promise((r) => setTimeout(r, intervalMs))
     await loadDrama()
-    if (checker()) return
+    if (pipelineAbortScopeActive && pipelineAbortRequested.value) throw Object.assign(new Error('全流程已取消'), { pipelineAborted: true })
+    if (checker()) return true
   }
+  return false
 }
 
 function resolvePollMeta(meta = {}) {
@@ -7217,9 +7254,25 @@ function pollTaskWithPause(taskId, onDone, meta = {}) {
   })
 }
 
+/** 暂停时等待恢复；若期间取消（停止全流程）也立即返回，避免永远挂起。 */
 function waitForResume() {
   return new Promise((resolve) => {
-    pipelineResolveResume = resolve
+    if (pipelineAbortRequested.value) {
+      pipelineResolveResume = null
+      resolve()
+      return
+    }
+    let timer = null
+    const done = () => {
+      if (timer) clearInterval(timer)
+      timer = null
+      pipelineResolveResume = null
+      resolve()
+    }
+    pipelineResolveResume = done
+    timer = setInterval(() => {
+      if (pipelineAbortRequested.value) done()
+    }, 250)
   })
 }
 
@@ -7274,21 +7327,82 @@ async function runPipelineCountdown(totalSeconds, msg) {
   }
 }
 
-/** 执行可失败步骤，失败时重试最多 maxRetries 次；fn 返回 { paused: true } 表示暂停不重试；返回 true 表示成功；抛错会触发重试 */
-async function pipelineWithRetry(stepName, fn, maxRetries = 3) {
+/** 执行可失败步骤，失败时重试最多 maxRetries 次。
+ * - fn 返回 { paused: true } 表示暂停，不重试、不当作失败；
+ * - fn 返回 false / { ok: false } 视为明确失败（例如轮询耗尽）；
+ * - 抛错会重试，但永久性配置错误（如 ModelNotOpen）只尝试一次；
+ * - 成功返回 { ok: true }；失败返回 { ok: false, error, nonRetryable, attempts }。
+ * 取消异常（pipelineAborted）立即向上抛出，绝不重试或吞掉。
+ */
+async function pipelineWithRetry(stepName, fn, maxRetries = 3, options = {}) {
+  const kind = options.kind || 'generic'
   let lastErr
+  let attempts = 0
+  let nonRetryable = false
   for (let r = 0; r < maxRetries; r++) {
+    attempts = r + 1
     try {
       const result = await fn()
       if (result && result.paused === true) return result
-      return true
+      if (result === false || (result && typeof result === 'object' && result.ok === false)) {
+        const explicit = result && typeof result === 'object' && result.error
+          ? result.error
+          : '步骤未返回成功结果（轮询耗尽或未提交任务）'
+        throw new Error(explicit)
+      }
+      return { ok: true }
     } catch (e) {
+      if (e && e.pipelineAborted) throw e
       lastErr = e
+      nonRetryable = isNonRetryablePipelineError(e)
+      if (nonRetryable) break
       if (r < maxRetries - 1) await pipelineRest()
     }
   }
-  addPipelineError(stepName, '重试3次均失败: ' + (lastErr?.message || String(lastErr)))
-  return false
+  const safeMessage = mapPipelineError(lastErr, { kind })
+  const suffix = nonRetryable ? '' : `（已尝试${attempts}次）`
+  addPipelineError(stepName, safeMessage + suffix)
+  return { ok: false, error: safeMessage, nonRetryable, attempts }
+}
+
+function throwIfPipelineCancelled() {
+  if (pipelineAbortRequested.value) {
+    throw Object.assign(new Error('全流程已取消'), { pipelineAborted: true })
+  }
+}
+
+/** 已安全映射过的失败，外层不得再重复记录/重新映射。 */
+function throwPipelineStop(message) {
+  throw Object.assign(new Error(message), { pipelineOutcomeFailure: true })
+}
+
+function failPipelineStep(stepName, raw, kind, failures) {
+  const safe = mapPipelineError(raw, { kind })
+  addPipelineError(stepName, safe)
+  failures.push({ stage: stepName, message: safe })
+  throwPipelineStop(`${stepName}未完成：${safe}`)
+}
+
+/** 暂停后恢复：不静默跳过未完成步骤，也不进入更昂贵的下游阶段。 */
+async function settlePausedPipelineStage(stageName, failures) {
+  await waitForResume()
+  throwIfPipelineCancelled()
+  addPipelineError(stageName, '步骤因暂停未完成，已停止后续流程')
+  failures.push({ stage: stageName, message: '暂停后本步骤未完成' })
+  throwPipelineStop(`${stageName}因暂停未完成，请重新执行该步骤后重试（本次未计为成功）`)
+}
+
+/** 一个并发阶段结束后统一判定：失败/暂停都不得继续下游。 */
+async function finishPipelineStage(stageName, stageResult, failures) {
+  if (stageResult && stageResult.paused) {
+    await settlePausedPipelineStage(stageName, failures)
+    return
+  }
+  const verdict = evaluateStageOutcome(stageResult, stageName)
+  if (verdict.action === 'stop') {
+    for (const item of verdict.failures) failures.push(item)
+    throwPipelineStop(verdict.message)
+  }
 }
 
 async function startOneClickPipeline() {
@@ -7302,11 +7416,13 @@ async function startOneClickPipeline() {
   pipelineRunning.value = true
   pipelinePaused.value = false
   pipelineAbortRequested.value = false
+  pipelineAbortScopeActive = true
   try {
     await runOneClickPipeline(false)
   } catch (e) {
     if (!e?.pipelineAborted) throw e
   } finally {
+    pipelineAbortScopeActive = false
     pipelineRunning.value = false
     pipelineActiveTasks.clear()
   }
@@ -7342,6 +7458,10 @@ async function runOneClickPipeline(textOnly = false) {
   const dramaIdVal = dramaId.value
   if (!episodeId || !dramaIdVal) return
   const style = getSelectedStyle()
+  const failures = []
+  const blocked = []
+  let mergeState = { submitted: false, status: '', videoUrl: '' }
+  let textReady = false
 
   try {
     // ════════════════════════════════════════════════════════
@@ -7359,15 +7479,15 @@ async function runOneClickPipeline(textOnly = false) {
         const taskId = res?.task_id
         if (taskId) {
           const result = await pollTaskWithPause(taskId, () => loadDrama())
-          if (result?.paused) { await waitForResume(); return }
-          if (result?.error) { addPipelineError('提取角色', result.error); return }
+          if (result?.paused) { await settlePausedPipelineStage('提取角色', failures) }
+          if (result?.error) { failPipelineStep('提取角色', result.error, 'text', failures) }
         } else {
           await loadDrama()
         }
         await pipelineRest()
       } catch (e) {
-        addPipelineError('提取角色', e.message || String(e))
-        return
+        if (e?.pipelineOutcomeFailure || e?.pipelineAborted) throw e
+        failPipelineStep('提取角色', e, 'text', failures)
       }
       chars = store.currentEpisode?.characters ?? []
     } else {
@@ -7384,15 +7504,15 @@ async function runOneClickPipeline(textOnly = false) {
         const taskId = res?.task_id
         if (taskId) {
           const result = await pollTaskWithPause(taskId, () => loadDrama())
-          if (result?.paused) { await waitForResume(); return }
-          if (result?.error) { addPipelineError('提取场景', result.error); return }
+          if (result?.paused) { await settlePausedPipelineStage('提取场景', failures) }
+          if (result?.error) { failPipelineStep('提取场景', result.error, 'text', failures) }
         } else {
           await loadDrama()
         }
         await pipelineRest()
       } catch (e) {
-        addPipelineError('提取场景', e.message || String(e))
-        return
+        if (e?.pipelineOutcomeFailure || e?.pipelineAborted) throw e
+        failPipelineStep('提取场景', e, 'text', failures)
       }
       sceneList = store.currentEpisode?.scenes ?? []
     } else {
@@ -7409,15 +7529,15 @@ async function runOneClickPipeline(textOnly = false) {
         const taskId = res?.task_id
         if (taskId) {
           const result = await pollTaskWithPause(taskId, () => loadDrama())
-          if (result?.paused) { await waitForResume(); return }
-          if (result?.error) { addPipelineError('提取道具', result.error); return }
+          if (result?.paused) { await settlePausedPipelineStage('提取道具', failures) }
+          if (result?.error) { failPipelineStep('提取道具', result.error, 'text', failures) }
         } else {
           await loadDrama()
         }
         await pipelineRest()
       } catch (e) {
-        addPipelineError('提取道具', e.message || String(e))
-        // 道具提取失败不中断流程
+        if (e?.pipelineOutcomeFailure || e?.pipelineAborted) throw e
+        failPipelineStep('提取道具', e, 'text', failures)
       }
       propList = store.props ?? []
     } else {
@@ -7445,13 +7565,15 @@ async function runOneClickPipeline(textOnly = false) {
         const taskId = res?.task_id ?? (typeof res === 'string' ? res : null)
         if (taskId) {
           const result = await pollTaskWithPause(taskId, () => loadDrama())
-          if (result?.paused) { clearInterval(sbRefreshTimer); await waitForResume(); return }
+          if (result?.paused) {
+            clearInterval(sbRefreshTimer)
+            await settlePausedPipelineStage('生成分镜', failures)
+          }
           if (result?.error) {
             // 任务失败，但后端可能已保存了部分分镜，确保最新状态显示出来再停止
             await loadDrama()
-            addPipelineError('生成分镜', result.error)
             clearInterval(sbRefreshTimer)
-            return
+            failPipelineStep('生成分镜', result.error, 'text', failures)
           }
           if (result?.result?.truncated) {
             sbTruncatedWarning.value = true
@@ -7461,9 +7583,9 @@ async function runOneClickPipeline(textOnly = false) {
         await loadDrama()
         await pipelineRest()
       } catch (e) {
-        addPipelineError('生成分镜', e.message || String(e))
         clearInterval(sbRefreshTimer)
-        return
+        if (e?.pipelineOutcomeFailure || e?.pipelineAborted) throw e
+        failPipelineStep('生成分镜', e, 'text', failures)
       }
       clearInterval(sbRefreshTimer)
       await loadStoryboardMedia()
@@ -7472,7 +7594,14 @@ async function runOneClickPipeline(textOnly = false) {
       setPipelineStep(4, `已有 ${boards.length} 个分镜，跳过生成`)
     }
 
+    if (!boards.length) {
+      addPipelineError('生成分镜', '未生成任何分镜，流程未完成')
+      failures.push({ stage: '生成分镜', message: '分镜为空' })
+      throwPipelineStop('未生成任何分镜，无法继续生成视频，请重试分镜脚本步骤')
+    }
+
     const generatedSbThisPipeline = !hadBoardsBeforeStep4
+    let polishFailures = 0
     if (generatedSbThisPipeline && storyboardUniversalOmni.value) {
       await checkPause()
       await polishUniversalSegmentsAfterGeneration({
@@ -7482,16 +7611,38 @@ async function runOneClickPipeline(textOnly = false) {
             4,
             `润色全能分镜(${cur}/${total}) #${sb.storyboard_number ?? cur} ${(sb.title || '').slice(0, 16)}`
           ),
-        onShotError: (sb, msg) =>
-          addPipelineError('润色全能分镜', `镜#${sb.storyboard_number ?? sb.id}: ${msg}`),
+        onShotError: (sb, msg) => {
+          polishFailures += 1
+          addPipelineError('润色全能分镜', mapPipelineError(msg, { kind: 'text' }))
+        },
       })
       await loadDrama()
       await loadStoryboardMedia()
     }
+    boards = store.storyboards || []
+    if (!boards.length) {
+      addPipelineError('生成分镜', '未生成任何分镜，流程未完成')
+      failures.push({ stage: '生成分镜', message: '分镜为空' })
+      throwPipelineStop('未生成任何分镜，无法继续生成视频，请重试分镜脚本步骤')
+    }
+    if (polishFailures > 0) {
+      failures.push({ stage: '润色全能分镜', message: '部分分镜润色失败' })
+      throwPipelineStop(`润色全能分镜有 ${polishFailures} 个镜头未完成，文本尚未完整，请重试（本次未计为成功）`)
+    }
 
     if (textOnly) {
-      pipelineCurrentStep.value = '文本框架已就绪（未生成图片与视频）'
-      ElMessage.success('文本框架已生成：角色、场景、道具与分镜脚本已就绪')
+      textReady = true
+      const outcome = buildPipelineOutcome({
+        textOnly: true,
+        textReady,
+        failureCount: failures.length,
+        blockedCount: blocked.length,
+        errorCount: pipelineErrorLog.value.length,
+      })
+      pipelineCurrentStep.value = outcome.message
+      if (!outcome.success) throwPipelineStop(outcome.message)
+      ElMessage.success(outcome.message)
+      trackFilmCreateAction('one_click_text_complete', { extra: { error_count: 0 } })
       return
     }
 
@@ -7510,33 +7661,42 @@ async function runOneClickPipeline(textOnly = false) {
       const charsWithoutImage = chars.filter((c) => !hasAssetImage(c))
       const concurrency = pipelineConcurrency.value
       setPipelineStep(5, `生成角色图（${charsWithoutImage.length} 个，并发 ${concurrency}）...`)
-      const { paused } = await runConcurrently(charsWithoutImage, concurrency, async (char) => {
+      const stageResult = await runConcurrently(charsWithoutImage, concurrency, async (char) => {
         await checkPause()
         generatingCharIds.add(char.id)
         try {
           const stepName = '角色图 ' + (char.name || char.id)
-          const ok = await pipelineWithRetry(stepName, async () => {
+          const outcome = await pipelineWithRetry(stepName, async () => {
             const res = await characterAPI.generateImage(char.id, undefined, style)
             const taskId = res?.image_generation?.task_id ?? res?.task_id
             if (taskId) {
               const result = await pollTaskWithPause(taskId, () => loadDrama())
               if (result?.paused) return { paused: true }
               if (result?.error) throw new Error(result.error)
+              await loadDrama()
             } else {
               await loadDrama()
-              await pollUntilResourceHasImage(() => {
+              const found = await pollUntilResourceHasImage(() => {
                 const list = store.currentEpisode?.characters ?? []
                 const c = list.find((x) => Number(x.id) === Number(char.id))
                 return !!(c && (c.image_url || c.local_path))
               })
+              if (!found) throw new Error('未检测到角色图片（轮询超时）')
             }
-          })
-          if (ok && typeof ok === 'object' && ok.paused) return { paused: true }
+            const list = store.currentEpisode?.characters ?? []
+            const saved = list.find((x) => Number(x.id) === Number(char.id))
+            if (!saved || !(saved.image_url || saved.local_path)) {
+              throw new Error('任务完成但未获取到角色图片')
+            }
+          }, 3, { kind: 'image' })
+          if (outcome && outcome.paused) return { paused: true }
+          if (outcome && outcome.ok === false) return { failed: true, error: outcome.error }
+          return { ok: true }
         } finally {
           generatingCharIds.delete(char.id)
         }
       }, { getLabel: (char) => '角色图 ' + (char.name || char.id) })
-      if (paused) { await waitForResume() }
+      await finishPipelineStage('角色图', stageResult, failures)
     }
 
     // 步骤 6：生成场景图
@@ -7545,12 +7705,12 @@ async function runOneClickPipeline(textOnly = false) {
       const concurrency = pipelineConcurrency.value
       setPipelineStep(6, `生成场景图（${scenesWithoutImage.length} 个，并发 ${concurrency}）...`)
       await checkPause()
-      const { paused } = await runConcurrently(scenesWithoutImage, concurrency, async (scene) => {
+      const stageResult = await runConcurrently(scenesWithoutImage, concurrency, async (scene) => {
         await checkPause()
         generatingSceneIds.add(scene.id)
         try {
           const stepName = '场景图 ' + (scene.location || scene.id)
-          const ok = await pipelineWithRetry(stepName, async () => {
+          const outcome = await pipelineWithRetry(stepName, async () => {
             const useQuad = !!sceneUseQuadGrid.value
             const res = await sceneAPI.generateImage({ scene_id: scene.id, model: undefined, style, use_quad_grid: useQuad })
             const taskId = res?.image_generation?.task_id ?? res?.task_id
@@ -7558,21 +7718,30 @@ async function runOneClickPipeline(textOnly = false) {
               const result = await pollTaskWithPause(taskId, () => loadDrama())
               if (result?.paused) return { paused: true }
               if (result?.error) throw new Error(result.error)
+              await loadDrama()
             } else {
               await loadDrama()
-              await pollUntilResourceHasImage(() => {
+              const found = await pollUntilResourceHasImage(() => {
                 const list = store.currentEpisode?.scenes ?? []
                 const s = list.find((x) => Number(x.id) === Number(scene.id))
                 return !!(s && (s.image_url || s.local_path))
               })
+              if (!found) throw new Error('未检测到场景图片（轮询超时）')
             }
-          })
-          if (ok && typeof ok === 'object' && ok.paused) return { paused: true }
+            const list = store.currentEpisode?.scenes ?? []
+            const saved = list.find((x) => Number(x.id) === Number(scene.id))
+            if (!saved || !(saved.image_url || saved.local_path)) {
+              throw new Error('任务完成但未获取到场景图片')
+            }
+          }, 3, { kind: 'image' })
+          if (outcome && outcome.paused) return { paused: true }
+          if (outcome && outcome.ok === false) return { failed: true, error: outcome.error }
+          return { ok: true }
         } finally {
           generatingSceneIds.delete(scene.id)
         }
       }, { getLabel: (scene) => '场景图 ' + (scene.location || scene.id) })
-      if (paused) { await waitForResume() }
+      await finishPipelineStage('场景图', stageResult, failures)
     }
 
     // 步骤 7：生成道具图
@@ -7581,33 +7750,42 @@ async function runOneClickPipeline(textOnly = false) {
       const concurrency = pipelineConcurrency.value
       setPipelineStep(7, `生成道具图（${propsWithoutImage.length} 个，并发 ${concurrency}）...`)
       await checkPause()
-      const { paused } = await runConcurrently(propsWithoutImage, concurrency, async (prop) => {
+      const stageResult = await runConcurrently(propsWithoutImage, concurrency, async (prop) => {
         await checkPause()
         generatingPropIds.add(prop.id)
         try {
           const stepName = '道具图 ' + (prop.name || prop.id)
-          const ok = await pipelineWithRetry(stepName, async () => {
+          const outcome = await pipelineWithRetry(stepName, async () => {
             const res = await propAPI.generateImage(prop.id, undefined, style)
             const taskId = res?.image_generation?.task_id ?? res?.task_id
             if (taskId) {
               const result = await pollTaskWithPause(taskId, () => loadDrama())
               if (result?.paused) return { paused: true }
               if (result?.error) throw new Error(result.error)
+              await loadDrama()
             } else {
               await loadDrama()
-              await pollUntilResourceHasImage(() => {
+              const found = await pollUntilResourceHasImage(() => {
                 const list = store.props ?? []
                 const p = list.find((x) => Number(x.id) === Number(prop.id))
                 return !!(p && (p.image_url || p.local_path))
               })
+              if (!found) throw new Error('未检测到道具图片（轮询超时）')
             }
-          })
-          if (ok && typeof ok === 'object' && ok.paused) return { paused: true }
+            const list = store.props ?? []
+            const saved = list.find((x) => Number(x.id) === Number(prop.id))
+            if (!saved || !(saved.image_url || saved.local_path)) {
+              throw new Error('任务完成但未获取到道具图片')
+            }
+          }, 3, { kind: 'image' })
+          if (outcome && outcome.paused) return { paused: true }
+          if (outcome && outcome.ok === false) return { failed: true, error: outcome.error }
+          return { ok: true }
         } finally {
           generatingPropIds.delete(prop.id)
         }
       }, { getLabel: (prop) => '道具图 ' + (prop.name || prop.id) })
-      if (paused) { await waitForResume() }
+      await finishPipelineStage('道具图', stageResult, failures)
     }
 
     // ════════════════════════════════════════════════════════
@@ -7627,12 +7805,12 @@ async function runOneClickPipeline(textOnly = false) {
       const boardsWithoutImg = boards.filter((sb) => !hasSbImage(sb))
       const concurrency = pipelineConcurrency.value
       setPipelineStep(8, `生成分镜图（${boardsWithoutImg.length} 个，并发 ${concurrency}）...`)
-      const { paused } = await runConcurrently(boardsWithoutImg, concurrency, async (sb) => {
+      const stageResult = await runConcurrently(boardsWithoutImg, concurrency, async (sb) => {
         await checkPause()
         generatingSbImageIds.add(sb.id)
         try {
           const stepName = '分镜图 #' + (sb.storyboard_number ?? sb.id)
-          const ok = await pipelineWithRetry(stepName, async () => {
+          const outcome = await pipelineWithRetry(stepName, async () => {
             const useFirstLast = storyboardUseFirstLastFrame.value && !isSbUniversalMode(sb.id)
             let prompt = sb.polished_prompt || sb.image_prompt || sb.description || ''
             let frameTypeForCreate = undefined
@@ -7653,14 +7831,18 @@ async function runOneClickPipeline(textOnly = false) {
               const result = await pollTaskWithPause(res.task_id, () => loadSingleStoryboardMedia(sb.id))
               if (result?.paused) return { paused: true }
               if (result?.error) throw new Error(result.error)
-            } else await loadSingleStoryboardMedia(sb.id)
-          })
-          if (ok && typeof ok === 'object' && ok.paused) return { paused: true }
+            }
+            await loadSingleStoryboardMedia(sb.id)
+            if (!hasSbImage(sb)) throw new Error('任务完成但未获取到分镜图片')
+          }, 3, { kind: 'image' })
+          if (outcome && outcome.paused) return { paused: true }
+          if (outcome && outcome.ok === false) return { failed: true, error: outcome.error }
+          return { ok: true }
         } finally {
           generatingSbImageIds.delete(sb.id)
         }
       }, { getLabel: (sb) => '分镜图 #' + (sb.storyboard_number ?? sb.id) })
-      if (paused) { await waitForResume() }
+      await finishPipelineStage('分镜图', stageResult, failures)
     }
 
     // ════════════════════════════════════════════════════════
@@ -7676,23 +7858,38 @@ async function runOneClickPipeline(textOnly = false) {
     // 步骤 9：生成分镜视频
     {
       await loadStoryboardMedia()
-      const boards2 = (store.storyboards || []).filter((sb) => {
-        const vidList = sbVideos.value[sb.id] || []
-        if (vidList.some((v) => v.status === 'completed' && recordHasPlayableVideoUrl(v))) return false
-        if (isSbUniversalMode(sb.id)) {
-          if (!sbCanSubmitVideo(sb)) return false
-          return collectSbOmniReferenceAbsoluteUrls(sb).length > 0
-        }
-        return !!getSbFirstFrameUrl(sb)
+      const allBoards = store.storyboards || []
+      const readiness = assessShotVideoReadiness({
+        shots: allBoards,
+        hasPlayableVideo: (sb) => {
+          const vidList = sbVideos.value[sb.id] || []
+          return vidList.some((v) => v.status === 'completed' && recordHasPlayableVideoUrl(v))
+        },
+        hasRequiredReference: (sb) => {
+          if (isSbUniversalMode(sb.id)) {
+            return !!sbCanSubmitVideo(sb) && collectSbOmniReferenceAbsoluteUrls(sb).length > 0
+          }
+          return !!getSbFirstFrameUrl(sb)
+        },
+        describe: (sb) => '#' + (sb.storyboard_number ?? sb.id),
       })
+      for (const item of readiness.blocked) {
+        const message = `镜${item.label}缺少生成视频所需的图片/参考图，已阻断`
+        addPipelineError('分镜视频', message)
+        blocked.push({ stage: '分镜视频', message })
+      }
+      if (blocked.length > 0) {
+        throwPipelineStop(`分镜视频有 ${blocked.length} 个镜头缺少必需的图片/参考图，已停止后续合成；请补全后重试（本次未计为成功）`)
+      }
+      const boards2 = readiness.ready
       const concurrency = pipelineVideoConcurrency.value
       setPipelineStep(9, `生成分镜视频（${boards2.length} 个，并发 ${concurrency}）...`)
-      const { paused } = await runConcurrently(boards2, concurrency, async (sb) => {
+      const stageResult = await runConcurrently(boards2, concurrency, async (sb) => {
         await checkPause()
         generatingSbVideoIds.add(sb.id)
         try {
           const stepName = '分镜视频 #' + (sb.storyboard_number ?? sb.id)
-          const ok = await pipelineWithRetry(stepName, async () => {
+          const outcome = await pipelineWithRetry(stepName, async () => {
             const universal = isSbUniversalMode(sb.id)
             const omniRefs = universal ? collectSbOmniReferenceAbsoluteUrls(sb) : []
             const firstFrameUrl = await getMainImageUrlForVideo(sb)
@@ -7723,13 +7920,29 @@ async function runOneClickPipeline(textOnly = false) {
               if (result?.paused) return { paused: true }
               if (result?.error) throw new Error(result.error)
             } else await loadSingleStoryboardMedia(sb.id)
-          })
-          if (ok && typeof ok === 'object' && ok.paused) return { paused: true }
+          }, 3, { kind: 'video' })
+          if (outcome && outcome.paused) return { paused: true }
+          if (outcome && outcome.ok === false) return { failed: true, error: outcome.error }
+          return { ok: true }
         } finally {
           generatingSbVideoIds.delete(sb.id)
         }
       }, { getLabel: (sb) => '分镜视频 #' + (sb.storyboard_number ?? sb.id) })
-      if (paused) { await waitForResume() }
+      await finishPipelineStage('分镜视频', stageResult, failures)
+
+      await loadStoryboardMedia()
+      const stillMissing = (store.storyboards || []).filter((sb) => {
+        const vidList = sbVideos.value[sb.id] || []
+        return !vidList.some((v) => v.status === 'completed' && recordHasPlayableVideoUrl(v))
+      })
+      if (stillMissing.length > 0) {
+        for (const sb of stillMissing) {
+          const message = `镜#${sb.storyboard_number ?? sb.id}仍没有可播放视频，已阻断合成`
+          addPipelineError('分镜视频', message)
+          blocked.push({ stage: '分镜视频', message })
+        }
+        throwPipelineStop(`分镜视频仍有 ${stillMissing.length} 个镜头未就绪，已停止合成；请重试该步骤（本次未计为成功）`)
+      }
     }
 
     // 步骤 10：合成整集视频
@@ -7738,26 +7951,74 @@ async function runOneClickPipeline(textOnly = false) {
     try {
       const result = await dramaAPI.finalizeEpisode(episodeId, getFinalizeMergeOptions())
       if (result?.task_id != null) {
+        mergeState.submitted = true
         const pollResult = await pollTaskWithPause(result.task_id, () => loadDrama())
-        if (pollResult?.paused) { await waitForResume(); return }
-        if (pollResult?.error) addPipelineError('合成整集视频', pollResult.error)
-        else await pipelineRest()
+        if (pollResult?.paused) { await settlePausedPipelineStage('合成整集视频', failures) }
+        if (pollResult?.status === 'completed') {
+          mergeState.status = 'completed'
+          await pipelineRest()
+        } else if (pollResult?.status === 'timeout') {
+          mergeState.status = 'timeout'
+        } else {
+          failPipelineStep('合成整集视频', pollResult?.error || '合成任务失败', 'video', failures)
+        }
       } else {
-        addPipelineError('合成整集视频', result?.message || '本集没有可合成的视频片段')
+        mergeState.submitted = false
+        mergeState.status = 'not_submitted'
       }
     } catch (e) {
-      addPipelineError('合成整集视频', e.message || String(e))
+      if (e?.pipelineOutcomeFailure || e?.pipelineAborted) throw e
+      failPipelineStep('合成整集视频', e, 'video', failures)
     }
 
-    pipelineCurrentStep.value = '一键生成视频流程已执行完成'
-    ElMessage.success('一键生成视频流程已执行完成')
+    await loadDrama()
+    mergeState.videoUrl = currentEpisodeVideoUrl.value
+    const outcome = buildPipelineOutcome({
+      failureCount: failures.length,
+      blockedCount: blocked.length,
+      errorCount: pipelineErrorLog.value.length,
+      merge: mergeState,
+    })
+    pipelineCurrentStep.value = outcome.message
+    if (!outcome.success) {
+      if (outcome.status === 'submitted' || outcome.status === 'merge_not_submitted') {
+        addPipelineError('合成整集视频', outcome.message)
+      }
+      ElMessage.warning(outcome.message)
+      trackFilmCreateAction('one_click_generate_failed', {
+        extra: {
+          message: outcome.message.slice(0, 120),
+          error_count: pipelineErrorLog.value.length,
+          failure_count: failures.length,
+          blocked_count: blocked.length,
+        },
+      })
+      return
+    }
+    ElMessage.success(outcome.message)
     trackFilmCreateAction('one_click_generate_complete', {
-      extra: { error_count: pipelineErrorLog.value.length },
+      extra: { error_count: 0, failure_count: 0, blocked_count: 0 },
     })
   } catch (e) {
-    addPipelineError('流程', e.message || String(e))
+    if (e?.pipelineAborted) {
+      pipelineCurrentStep.value = '全流程已取消'
+      ElMessage.info('全流程已取消')
+      trackFilmCreateAction('one_click_generate_failed', {
+        extra: { message: 'cancelled', error_count: pipelineErrorLog.value.length },
+      })
+      return
+    }
+    const safe = e?.pipelineOutcomeFailure ? String(e.message || '') : mapPipelineError(e)
+    if (!e?.pipelineOutcomeFailure) addPipelineError('流程', safe)
+    pipelineCurrentStep.value = safe
+    ElMessage.warning(safe)
     trackFilmCreateAction('one_click_generate_failed', {
-      extra: { message: String(e?.message || 'failed').slice(0, 120) },
+      extra: {
+        message: safe.slice(0, 120),
+        error_count: pipelineErrorLog.value.length,
+        failure_count: failures.length,
+        blocked_count: blocked.length,
+      },
     })
   }
 }
@@ -7769,9 +8030,11 @@ async function startRepairPipeline() {
   pipelineActiveTasks.clear()
   pipelineRunning.value = true
   pipelinePaused.value = false
+  pipelineAbortScopeActive = true
   try {
     await runRepairPipeline()
   } finally {
+    pipelineAbortScopeActive = false
     pipelineRunning.value = false
     pipelineActiveTasks.clear()
   }
@@ -9342,6 +9605,19 @@ html.light .section-desc { color: #6b7280; }
   padding: 8px;
   line-height: 1.4;
   word-break: break-all;
+  text-align: center;
+}
+.asset-cover-error-badge {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  left: 6px;
+  padding: 5px 7px;
+  border-radius: 4px;
+  background: rgba(69, 10, 10, 0.92);
+  color: #fee2e2;
+  font-size: 0.72rem;
+  line-height: 1.35;
   text-align: center;
 }
 .sb-image-error {

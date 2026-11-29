@@ -890,10 +890,10 @@ assert.ok(
 );
 for (const [file, guard] of [
   ["app/api/localminidrama/continuation/route.ts", "assertTrustedLoopbackMutation("],
-  ["app/api/localminidrama/dramas/route.ts", "assertTrustedLoopbackMutation("],
+  ["lib/localminidrama/dramasRoute.ts", "assertTrustedLoopbackMutation("],
   ["app/api/localminidrama/status/route.ts", "isLoopbackReadRequest("],
   ["app/api/localminidrama/capabilities/route.ts", "isLoopbackReadRequest("],
-  ["app/api/localminidrama/projects/[projectId]/context/route.ts", "isLoopbackReadRequest("],
+  ["lib/localminidrama/projectContextRoute.ts", "isLoopbackReadRequest("],
 ] as const) {
   assert.ok((await source(file)).includes(guard), `${file} must remain loopback-only`);
 }

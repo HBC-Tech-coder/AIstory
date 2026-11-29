@@ -3,12 +3,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { CreatorProjectContextPanel } from "@/components/CreatorProjectContextPanel";
+import type { ProjectContextState } from "@/components/CreatorProjectContextPanel";
 import { CaseAssetReviewPanel } from "@/components/CaseAssetReviewPanel";
 import { LocalMiniDramaStudio } from "@/components/LocalMiniDramaStudio";
 import { LocalGenerationPanel } from "@/components/LocalGenerationPanel";
+import { ParkComfyProductionPanel } from "@/components/ParkComfyProductionPanel";
 import { CreatorWorkflowRegistryPanel } from "@/components/CreatorWorkflowRegistryPanel";
 import { SteamVideoGenerationPreflightPanel } from "@/components/SteamVideoGenerationPreflightPanel";
 import { SteamVideoProductionPlanPanel } from "@/components/SteamVideoProductionPlanPanel";
+import { StudioMultimodalPanel } from "@/components/StudioMultimodalPanel";
+import { UserChip } from "@/components/UserChip";
 import {
   CREATOR_STUDIO_MODULES,
   resolveCreatorStudioModuleUrl,
@@ -30,11 +34,20 @@ import type {
 import type { ComfyUIProviderStatus } from "@/lib/providers/comfyui/types";
 import type { VolcengineAgentPlanStatus } from "@/lib/providers/volcengine-agent-plan/types";
 import type { LanGpuCoordinatorStudioStatus } from "@/lib/gpu-coordinator/generationJobAdapter";
+import { localMiniDramaProjectAssetsUrl } from "@/lib/localminidrama/owner/urls";
 
 type CreatorStudioShellProps = {
   initialTemplateId?: string;
   initialModule?: CreatorStudioModuleId;
   homeHref: string;
+};
+
+type ProjectListState = "loading" | "ready" | "login" | "error";
+
+type ProjectListRead = {
+  status: number;
+  ok: boolean;
+  payload: { ok?: boolean; data?: LocalMiniDramaListResult } | null;
 };
 
 async function readJson<T>(url: string): Promise<T> {
@@ -58,15 +71,18 @@ export function CreatorStudioShell({
     useState<CreatorStudioModuleId>(initialModule ?? "aistory-script");
   const [projectId, setProjectId] = useState<number | null>(null);
   const [projects, setProjects] = useState<LocalMiniDramaDrama[]>([]);
+  const [projectListState, setProjectListState] =
+    useState<ProjectListState>("loading");
   const [projectContext, setProjectContext] =
     useState<LocalMiniDramaProjectContext | null>(null);
   const [projectContextState, setProjectContextState] =
-    useState<"idle" | "loading" | "ready" | "empty" | "error">("idle");
+    useState<ProjectContextState>("idle");
   const [projectContextRevision, setProjectContextRevision] = useState(0);
   const [projectAssetRevision, setProjectAssetRevision] = useState(0);
   const [projectAssetCount, setProjectAssetCount] = useState(0);
   const [capabilities, setCapabilities] =
     useState<LocalMiniDramaCapabilityStatus | null>(null);
+  const [capabilityChecked, setCapabilityChecked] = useState(false);
   const [comfyStatus, setComfyStatus] =
     useState<ComfyUIProviderStatus | null>(null);
   const [volcengineStatus, setVolcengineStatus] =
@@ -90,6 +106,12 @@ export function CreatorStudioShell({
 
   const refresh = useCallback(async () => {
     setRefreshing(true);
+    setProjectListState("loading");
+    // Ownership is identity-scoped. Clear the previous projection before a
+    // fresh auth read so a signed-out or changed identity never sees stale
+    // project titles while the replacement request is pending.
+    setProjects([]);
+    setProjectId(null);
     try {
       const [local, volcengine, lanGpu, projectList] = await Promise.all([
         readJson<LocalMiniDramaCapabilityStatus>(
@@ -101,15 +123,41 @@ export function CreatorStudioShell({
         readJson<LanGpuCoordinatorStudioStatus>(
           "/api/providers/gpu-connector-lan/status",
         ).catch(() => null),
-        readJson<{ ok: boolean; data?: LocalMiniDramaListResult }>(
-          "/api/localminidrama/dramas?page=1&page_size=100",
-        ).catch(() => null),
+        fetch("/api/localminidrama/dramas?page=1&page_size=100", {
+          cache: "no-store",
+        })
+          .then(async (response): Promise<ProjectListRead> => {
+            let payload: ProjectListRead["payload"] = null;
+            try {
+              payload = (await response.json()) as NonNullable<
+                ProjectListRead["payload"]
+              >;
+            } catch {
+              payload = null;
+            }
+            return { status: response.status, ok: response.ok, payload };
+          })
+          .catch(() => null),
       ]);
       setCapabilities(local);
+      setCapabilityChecked(true);
       setVolcengineStatus(volcengine);
       setLanGpuStatus(lanGpu);
-      const items = projectList?.ok ? projectList.data?.items ?? [] : [];
+      if (!projectList) {
+        setProjectListState("error");
+        return;
+      }
+      if (projectList.status === 401 || projectList.status === 403) {
+        setProjectListState("login");
+        return;
+      }
+      if (!projectList.ok || projectList.payload?.ok !== true) {
+        setProjectListState("error");
+        return;
+      }
+      const items = projectList.payload.data?.items ?? [];
       setProjects(items);
+      setProjectListState("ready");
       setProjectId((current) => {
         if (current && items.some((project) => project.id === current)) return current;
         const stored = readRememberedCreatorStudioProject(
@@ -160,7 +208,10 @@ export function CreatorStudioShell({
     [activeModule, capabilities?.frontendUrl, projectId],
   );
   const localReady = capabilities?.ok === true;
-  const iframeIdentity = `${activeModule}:${projectId ?? "none"}:${resolved.url}`;
+  const localChecking = !capabilityChecked;
+  // The donor project list owns its current route. Keep that iframe mounted
+  // while a project-selected bridge message updates the outer selector.
+  const iframeIdentity = `${activeModule}:${activeModule === "projects" ? "shared" : projectId ?? "none"}:${resolved.url}`;
   const bridgeState =
     localReady && readyIframeIdentity === iframeIdentity
       ? "ready"
@@ -173,13 +224,16 @@ export function CreatorStudioShell({
   }, [iframeIdentity, localReady]);
 
   const selectProject = useCallback((id: number) => {
-    if (!Number.isSafeInteger(id) || id <= 0) return;
+    if (!Number.isSafeInteger(id) || id <= 0 || id === projectId) return;
+    setProjectContext(null);
+    setProjectContextState("loading");
+    setProjectAssetCount(0);
     setProjectId(id);
     setBridgeIntent((current) =>
       current?.projectId === id ? current : null,
     );
     rememberCreatorStudioProject(localStorage, id);
-  }, []);
+  }, [projectId]);
 
   const openBridgeModule = useCallback(
     (intent: CreatorStudioOpenModuleIntent) => {
@@ -196,9 +250,29 @@ export function CreatorStudioShell({
   );
 
   useEffect(() => {
+    if (localChecking) {
+      setProjectContext(null);
+      setProjectContextState("loading");
+      return;
+    }
     if (!localReady) {
       setProjectContext(null);
       setProjectContextState("idle");
+      return;
+    }
+    if (projectListState === "loading") {
+      setProjectContext(null);
+      setProjectContextState("loading");
+      return;
+    }
+    if (projectListState === "login") {
+      setProjectContext(null);
+      setProjectContextState("login");
+      return;
+    }
+    if (projectListState === "error") {
+      setProjectContext(null);
+      setProjectContextState("error");
       return;
     }
     if (projects.length === 0) {
@@ -219,18 +293,34 @@ export function CreatorStudioShell({
           ok?: boolean;
           data?: LocalMiniDramaProjectContext;
         };
+        if (controller.signal.aborted) return;
         if (!response.ok || !payload.ok || !payload.data) {
-          throw new Error("project-context-unavailable");
+          setProjectContext(null);
+          setProjectContextState(
+            response.status === 401 || response.status === 403
+              ? "login"
+              : response.status === 404
+                ? "not_owned"
+                : "error",
+          );
+          return;
         }
         setProjectContext(payload.data);
         setProjectContextState("ready");
       })
       .catch((error: unknown) => {
-        if (error instanceof DOMException && error.name === "AbortError") return;
+        if (controller.signal.aborted || error instanceof DOMException && error.name === "AbortError") return;
         setProjectContextState("error");
       });
     return () => controller.abort();
-  }, [localReady, projectContextRevision, projectId, projects.length]);
+  }, [
+    localChecking,
+    localReady,
+    projectContextRevision,
+    projectId,
+    projectListState,
+    projects.length,
+  ]);
 
   useEffect(() => {
     if (!projectId) {
@@ -238,7 +328,7 @@ export function CreatorStudioShell({
       return;
     }
     const controller = new AbortController();
-    void fetch(`/api/project-assets?projectId=${projectId}`, {
+    void fetch(localMiniDramaProjectAssetsUrl(projectId), {
       cache: "no-store",
       signal: controller.signal,
     })
@@ -319,7 +409,7 @@ export function CreatorStudioShell({
   }, [activeModule, bridgeIntent, capabilities?.frontendUrl, projectId]);
 
   useEffect(() => {
-    if (activeModule === "tasks" || activeModule === "media") {
+    if (activeModule === "projects" || activeModule === "tasks" || activeModule === "media") {
       sendHostContext();
     }
   }, [activeModule, sendHostContext]);
@@ -329,10 +419,15 @@ export function CreatorStudioShell({
   }, [sendHostContext]);
 
   const openCreatedProject = useCallback(
-    (id: number, destination: "production" | "canvas") => {
+    (
+      id: number,
+      destination: "production" | "canvas" | "park-comfy",
+    ) => {
       selectProject(id);
       setBridgeIntent(null);
-      setActiveModule(destination);
+      setActiveModule(
+        destination === "park-comfy" ? "park-comfy-production" : destination,
+      );
     },
     [selectProject],
   );
@@ -358,13 +453,23 @@ export function CreatorStudioShell({
           </div>
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <span
-              className={`border px-2.5 py-1.5 ${statusTone(localReady)}`}
+              className={`border px-2.5 py-1.5 ${
+                localChecking
+                  ? "border-blue-700/20 bg-blue-50 text-blue-800"
+                  : statusTone(localReady)
+              }`}
               title={capabilities?.message}
             >
               <i
-                className={`fa-solid mr-1.5 ${localReady ? "fa-circle-check" : "fa-triangle-exclamation"}`}
+                className={`fa-solid mr-1.5 ${
+                  localChecking
+                    ? "fa-spinner animate-spin"
+                    : localReady
+                      ? "fa-circle-check"
+                      : "fa-triangle-exclamation"
+                }`}
               />
-              本地制作引擎 {localReady ? "已连接" : "未连接"}
+              本地制作引擎 {localChecking ? "检查中" : localReady ? "已连接" : "未连接"}
             </span>
             <span
               className={`border px-2.5 py-1.5 ${statusTone(comfyStatus?.available === true)}`}
@@ -397,6 +502,7 @@ export function CreatorStudioShell({
               />
               刷新状态
             </button>
+            <UserChip />
           </div>
         </div>
       </header>
@@ -458,6 +564,14 @@ export function CreatorStudioShell({
                 }
               />
             </div>
+          ) : activeModule === "park-comfy-production" ? (
+            <div className="min-h-[calc(100vh-65px)]">
+              <ParkComfyProductionPanel
+                projects={projects}
+                projectId={projectId}
+                onSelectProject={selectProject}
+              />
+            </div>
           ) : activeModule === "models" ? (
             <CreatorWorkflowRegistryPanel providerStatus={comfyStatus} />
           ) : activeModule === "case-review" ? (
@@ -467,6 +581,10 @@ export function CreatorStudioShell({
               <SteamVideoProductionPlanPanel />
               <SteamVideoGenerationPreflightPanel />
             </>
+          ) : activeModule === "multimodal-understanding" ? (
+            <StudioMultimodalPanel key={activeModule} mode="understanding" />
+          ) : activeModule === "multimodal-generation" ? (
+            <StudioMultimodalPanel key={activeModule} mode="generation" />
           ) : (
             <div className="flex min-h-[calc(100vh-65px)] flex-col">
               <div className="ui-surface flex flex-wrap items-center gap-3 border-b px-4 py-3">
@@ -521,7 +639,19 @@ export function CreatorStudioShell({
                 </div>
               )}
 
-              {!localReady ? (
+              {localChecking ? (
+                <div className="ui-surface m-4 flex flex-1 items-center justify-center border p-8 text-center">
+                  <div className="max-w-xl">
+                    <i className="fa-solid fa-spinner ui-primary animate-spin text-4xl" />
+                    <h2 className="mt-4 font-serif text-2xl">
+                      正在检查本地制作引擎
+                    </h2>
+                    <p className="ui-muted mt-3 text-sm leading-6">
+                      正在确认本机后端与专业画布状态；尚未判定为断开。
+                    </p>
+                  </div>
+                </div>
+              ) : !localReady ? (
                 <div className="ui-surface m-4 flex flex-1 items-center justify-center border p-8 text-center">
                   <div className="max-w-xl">
                     <i className="fa-solid fa-plug-circle-xmark ui-primary text-4xl" />

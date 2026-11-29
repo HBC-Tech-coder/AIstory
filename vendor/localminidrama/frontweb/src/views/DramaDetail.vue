@@ -934,14 +934,9 @@ function epStatusLabel(status) {
 }
 
 async function onBatchImportEpisodes(importedEpisodes) {
-  const current = episodes.value.map((ep, i) => ({
-    episode_number: ep.episode_number ?? i + 1,
-    title: ep.title || '第' + (ep.episode_number ?? i + 1) + '集',
-    script_content: ep.script_content || '',
-    description: ep.description ?? null,
-    duration: ep.duration ?? 0,
-  }))
-  await dramaAPI.saveEpisodes(dramaId, [...current, ...importedEpisodes])
+  // 显式批量导入是“追加”意图：只提交新导入行，编号由后端按当前最大编号顺序分配，
+  // 保留相对顺序且不会用过期编号覆盖已有分集。
+  await dramaAPI.appendEpisodes(dramaId, importedEpisodes)
   await loadDrama()
 }
 
@@ -957,16 +952,8 @@ async function onDeleteEpisode(ep) {
   } catch { return }
   deletingEpisodeId.value = ep.id
   try {
-    const remaining = episodes.value
-      .filter((e) => e.id !== ep.id)
-      .map((e, i) => ({
-        episode_number: e.episode_number ?? i + 1,
-        title: e.title || '第' + (e.episode_number ?? i + 1) + '集',
-        script_content: e.script_content || '',
-        description: e.description ?? null,
-        duration: e.duration ?? 0,
-      }))
-    await dramaAPI.saveEpisodes(dramaId, remaining)
+    // 只显式删除当前 id；不重写其余分集（后端事务内校验归属）。
+    await dramaAPI.saveEpisodes(dramaId, [], { deleted_episode_ids: [ep.id] })
     ElMessage.success(`${label} 已删除`)
     await loadDrama()
   } catch (e) {
@@ -979,20 +966,16 @@ async function onDeleteEpisode(ep) {
 async function onAddEpisode() {
   addingEpisode.value = true
   try {
-    const list = episodes.value
-    const nextNum = list.length > 0
-      ? Math.max(...list.map((e) => Number(e.episode_number) || 0), 0) + 1
-      : 1
-    const updated = list.map((ep, i) => ({
-      episode_number: ep.episode_number ?? i + 1,
-      title: ep.title || '第' + (ep.episode_number ?? i + 1) + '集',
-      script_content: ep.script_content || '',
-      description: ep.description ?? null,
-      duration: ep.duration ?? 0
-    }))
-    updated.push({ episode_number: nextNum, title: '第' + nextNum + '集', script_content: '', description: null, duration: 0 })
-    await dramaAPI.saveEpisodes(dramaId, updated)
-    ElMessage.success('已添加第' + nextNum + '集')
+    // 追加模式：编号由后端在事务内分配，避免用过期 nextNum 覆盖已有分集。
+    const res = await dramaAPI.appendEpisodes(dramaId, [
+      { title: '', script_content: '', description: null, duration: 0 }
+    ])
+    const created = res?.episodes?.[0]
+    if (!created?.id) throw new Error('后端未返回新增分集')
+    const label = '第' + created.episode_number + '集'
+    // 自动标题使用后端实际编号，按实际 id 定向更新（不影响其它分集）。
+    await dramaAPI.saveEpisodes(dramaId, [{ id: created.id, title: label }])
+    ElMessage.success('已添加' + label)
     await loadDrama()
   } catch (e) {
     ElMessage.error(e.message || '添加失败')

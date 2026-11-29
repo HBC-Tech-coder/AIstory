@@ -106,6 +106,16 @@ export async function adoptGenerationJobArtifact(
   ) {
     throw new Error("LocalMiniDrama job belongs to a different project.");
   }
+  if (
+    job.provider === "comfyui" && job.input.scail2 &&
+    job.input.scail2.projectId !== projectId
+  ) {
+    throw new Error("SCAIL2 job belongs to a different project.");
+  }
+  if (job.provider === "comfyui" && job.input.scail2Restore &&
+    job.input.scail2Restore.projectId !== projectId) {
+    throw new Error("SCAIL2 restoration belongs to a different project.");
+  }
 
   const mediaMatch = SAFE_MEDIA_URL.exec(job.artifact.url);
   if (!mediaMatch) {

@@ -174,8 +174,8 @@ Dreamy watercolor style with soft tones and nostalgic atmosphere
       betaUsers: "BETA USERS",
       qqGroupLabel: "QQ Group: ",
       qqGroupAlt: "AIstory Public Beta Group QR Code (Group ID: 575404333)",
-      legalNotice: (params: { analyticsOn?: boolean }) => {
-        const base = "During public beta, this product is free to use but stability may vary with concurrent user load.<br />Content generated during public beta is not saved on servers. To preserve your experience, use the export gallery or story sharing features after playing.<br />AI-generated content does not represent our team's stance.";
+      legalNotice: (params: { analyticsOn?: boolean; sharedLocal?: boolean }) => {
+        const base = params.sharedLocal ? "Text and images generated with shared workspace models are saved on this server. Matching branches and settings of public stories can be reused; personal stories remain session-scoped. Play progress and preferences stay in this browser. AI-generated content does not represent our team’s views." : "During public beta, this product is free to use but stability may vary with concurrent user load.<br />Content generated during public beta is not saved on servers. To preserve your experience, use the export gallery or story sharing features after playing.<br />AI-generated content does not represent our team's stance.";
         if (params.analyticsOn) {
           return `${base}<br />This site uses open-source <a href="https://umami.is/" target="_blank" rel="noopener noreferrer">Umami</a> for privacy-friendly anonymous analytics: no cookies, no personal data collection, no transmission of your inputs, no cross-site tracking.`;
         }

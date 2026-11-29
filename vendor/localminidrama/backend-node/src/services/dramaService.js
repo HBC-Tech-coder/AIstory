@@ -653,49 +653,189 @@ function saveCharacters(db, log, dramaId, req) {
   return true;
 }
 
+function validateEpisodeBatch(episodes) {
+  if (!Array.isArray(episodes)) throw new Error('episodes 必须为数组');
+  const seenIds = new Set();
+  episodes.forEach((ep, index) => {
+    if (!ep || typeof ep !== 'object' || Array.isArray(ep)) {
+      throw new Error(`episodes[${index}] 必须为对象`);
+    }
+    if (ep.id !== undefined && ep.id !== null) {
+      const id = Number(ep.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        throw new Error(`episodes[${index}].id 无效`);
+      }
+      if (seenIds.has(id)) {
+        throw new Error(`episodes 中存在重复 id: ${id}`);
+      }
+      seenIds.add(id);
+    }
+    if (ep.episode_number !== undefined && ep.episode_number !== null) {
+      const num = Number(ep.episode_number);
+      if (!Number.isInteger(num) || num < 0) {
+        throw new Error(`episodes[${index}].episode_number 无效`);
+      }
+    } else if (ep.id === undefined || ep.id === null) {
+      throw new Error(`episodes[${index}] 缺少 episode_number`);
+    }
+  });
+}
+
+// 普通分集保存：只更新提交的字段/分集，绝不因“未提交”而删除其它分集。
+// 显式删除必须通过 deleted_episode_ids（或 delete_episode_ids）传入，避免误删。
 function saveEpisodes(db, log, dramaId, req) {
   const did = Number(dramaId);
   const drama = getDramaById(db, did);
   if (!drama) return false;
   const episodes = req.episodes || [];
-  const now = new Date().toISOString();
+  const explicitDeleteIds = req.deleted_episode_ids ?? req.delete_episode_ids ?? [];
+  if (!Array.isArray(explicitDeleteIds)) throw new Error('deleted_episode_ids 必须为数组');
 
-  // 按 episode_number upsert：保留已有分集的 id，避免关联数据（角色/场景/道具/分镜）孤岛化
-  const keptNumbers = new Set();
-  for (const ep of episodes) {
-    const num = ep.episode_number ?? 0;
-    keptNumbers.add(num);
-    // 查找已有的（包含软删除的，以防重新激活）
-    const existing = db.prepare(
-      'SELECT id FROM episodes WHERE drama_id = ? AND episode_number = ? ORDER BY deleted_at IS NOT NULL ASC, id ASC LIMIT 1'
-    ).get(did, num);
-    if (existing) {
-      // 更新已有分集，保留 id
-      db.prepare(
-        `UPDATE episodes SET title = ?, script_content = ?, description = ?, duration = ?, deleted_at = NULL, updated_at = ? WHERE id = ?`
-      ).run(ep.title || '', ep.script_content ?? null, ep.description ?? null, ep.duration ?? 0, now, existing.id);
-    } else {
-      // 新增
+  // 先校验整批，任何一条非法都不修改数据库
+  validateEpisodeBatch(episodes);
+  const deleteIds = explicitDeleteIds.map((id) => {
+    const n = Number(id);
+    if (!Number.isInteger(n) || n <= 0) throw new Error('deleted_episode_ids 含无效 id');
+    return n;
+  });
+
+  const now = new Date().toISOString();
+  const run = db.transaction(() => {
+    // 事务内先验证所有显式删除 id：必须存在且属于当前项目，否则整批拒绝（不改任何行）。
+    // 同项目已软删除的 id 允许重复提交（幂等）。
+    for (const id of deleteIds) {
+      const row = db.prepare('SELECT id, drama_id FROM episodes WHERE id = ?').get(id);
+      if (!row) throw new Error(`要删除的分集不存在: ${id}`);
+      if (Number(row.drama_id) !== did) throw new Error(`要删除的分集不属于当前项目: ${id}`);
+    }
+
+    for (const ep of episodes) {
+      // 按 id 定向更新；只匹配未删除的行，软删除分集不会被复活
+      let existing = null;
+      if (ep.id !== undefined && ep.id !== null) {
+        existing = db.prepare(
+          'SELECT id FROM episodes WHERE id = ? AND drama_id = ? AND deleted_at IS NULL'
+        ).get(Number(ep.id), did);
+        // 指定了 id 但已不存在/已删除：视为目标已失效，跳过而不是改写其它分集
+        if (!existing) continue;
+      } else {
+        const num = Number(ep.episode_number);
+        existing = db.prepare(
+          'SELECT id FROM episodes WHERE drama_id = ? AND episode_number = ? AND deleted_at IS NULL ORDER BY id ASC LIMIT 1'
+        ).get(did, num);
+      }
+
+      if (existing) {
+        // 仅更新显式提交的字段，未提交字段保留数据库中的原值（正文/关联/删除状态不受影响）
+        const fields = [];
+        const params = [];
+        if ('episode_number' in ep) { fields.push('episode_number = ?'); params.push(Number(ep.episode_number)); }
+        if ('title' in ep) { fields.push('title = ?'); params.push(ep.title ?? ''); }
+        if ('script_content' in ep) { fields.push('script_content = ?'); params.push(ep.script_content ?? null); }
+        if ('description' in ep) { fields.push('description = ?'); params.push(ep.description ?? null); }
+        if ('duration' in ep) { fields.push('duration = ?'); params.push(ep.duration ?? 0); }
+        if (fields.length > 0) {
+          fields.push('updated_at = ?');
+          params.push(now, existing.id);
+          db.prepare(`UPDATE episodes SET ${fields.join(', ')} WHERE id = ?`).run(...params);
+        }
+        continue;
+      }
+
+      // 新分集（没有 id 且没有可匹配的 live episode_number）
+      const num = Number(ep.episode_number);
       db.prepare(
         `INSERT INTO episodes (drama_id, episode_number, title, script_content, description, duration, status, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, 'draft', ?, ?)`
-      ).run(did, num, ep.title || '', ep.script_content ?? null, ep.description ?? null, ep.duration ?? 0, now, now);
+      ).run(did, num, ep.title ?? '', ep.script_content ?? null, ep.description ?? null, ep.duration ?? 0, now, now);
     }
-  }
 
-  // 软删除本次未提交的分集（如用户删掉了某一集）
-  const liveEpisodes = db.prepare(
-    'SELECT id, episode_number FROM episodes WHERE drama_id = ? AND deleted_at IS NULL'
-  ).all(did);
-  for (const row of liveEpisodes) {
-    if (!keptNumbers.has(row.episode_number)) {
-      db.prepare('UPDATE episodes SET deleted_at = ? WHERE id = ?').run(now, row.id);
+    // 显式删除（保留独立删除能力）；忽略不属于该项目或已删除的 id
+    for (const id of deleteIds) {
+      db.prepare(
+        'UPDATE episodes SET deleted_at = ?, updated_at = ? WHERE id = ? AND drama_id = ? AND deleted_at IS NULL'
+      ).run(now, now, id, did);
     }
-  }
 
-  db.prepare('UPDATE dramas SET updated_at = ? WHERE id = ?').run(now, did);
-  log.info('Episodes saved', { drama_id: dramaId, count: episodes.length });
+    // 分集数是派生字段，新增/显式删除后按当前未删除分集回写。
+    const liveCount = db.prepare(
+      'SELECT COUNT(*) AS c FROM episodes WHERE drama_id = ? AND deleted_at IS NULL'
+    ).get(did).c;
+    db.prepare('UPDATE dramas SET total_episodes = ?, updated_at = ? WHERE id = ?')
+      .run(liveCount, now, did);
+  });
+  run();
+
+  log.info('Episodes saved', {
+    drama_id: did,
+    count: episodes.length,
+    deleted: deleteIds.length,
+  });
   return true;
+}
+
+function validateAppendBatch(episodes) {
+  if (!Array.isArray(episodes)) throw new Error('episodes 必须为数组');
+  episodes.forEach((ep, index) => {
+    if (!ep || typeof ep !== 'object' || Array.isArray(ep)) {
+      throw new Error(`episodes[${index}] 必须为对象`);
+    }
+    // 追加语义下浏览器提供的分集 id 一律拒绝：已有分集绝不能被更新/复活。
+    if (ep.id !== undefined && ep.id !== null) {
+      throw new Error(`episodes[${index}] 追加模式不允许携带 id`);
+    }
+  });
+}
+
+// 显式“追加”意图（区别于旧 saveEpisodes 的定向编辑/保存）：
+// - 忽略浏览器提供的 episode_number，事务内按 MAX(episode_number)（含已软删除行）重新分配；
+// - 只插入全新的行，绝不按编号 upsert、绝不更新/复活已有分集；
+// - 整批先校验，任何一条非法/插入失败都回滚整批；
+// - 允许空数组（手动占位），返回实际插入的 id/编号。
+function appendEpisodes(db, log, dramaId, req) {
+  const did = Number(dramaId);
+  const drama = getDramaById(db, did);
+  if (!drama) return null;
+  const episodes = req?.episodes ?? [];
+  validateAppendBatch(episodes);
+
+  const now = new Date().toISOString();
+  const inserted = [];
+  const run = db.transaction(() => {
+    // 事务内重新读取当前最大编号（包含已软删除的分集），避免复用/覆盖旧编号。
+    const maxRow = db.prepare(
+      'SELECT MAX(episode_number) AS max_num FROM episodes WHERE drama_id = ?'
+    ).get(did);
+    let nextNum = Number(maxRow?.max_num ?? 0);
+    if (!Number.isFinite(nextNum)) nextNum = 0;
+    const ins = db.prepare(
+      `INSERT INTO episodes (drama_id, episode_number, title, script_content, description, duration, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'draft', ?, ?)`
+    );
+    for (const ep of episodes) {
+      nextNum += 1;
+      const info = ins.run(
+        did,
+        nextNum,
+        ep.title ?? '',
+        ep.script_content ?? null,
+        ep.description ?? null,
+        ep.duration ?? 0,
+        now,
+        now
+      );
+      inserted.push({ id: Number(info.lastInsertRowid), episode_number: nextNum });
+    }
+    const liveCount = db.prepare(
+      'SELECT COUNT(*) AS c FROM episodes WHERE drama_id = ? AND deleted_at IS NULL'
+    ).get(did).c;
+    db.prepare('UPDATE dramas SET total_episodes = ?, updated_at = ? WHERE id = ?')
+      .run(liveCount, now, did);
+  });
+  run.immediate();
+
+  log.info('Episodes appended', { drama_id: did, count: inserted.length });
+  return inserted;
 }
 
 function saveProgress(db, log, dramaId, req) {
@@ -871,6 +1011,7 @@ module.exports = {
   getCharacters,
   saveCharacters,
   saveEpisodes,
+  appendEpisodes,
   saveProgress,
   saveCanvasLayout,
   finalizeEpisode,

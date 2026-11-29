@@ -42,7 +42,8 @@ export async function runGenerateStoryFromPremise({
   storyGenerating.value = true
   try {
     let dramaId = store.dramaId
-    if (!dramaId) {
+    const isNewProject = !dramaId
+    if (isNewProject) {
       const drama = await dramaAPI.create({
         title: scriptTitle || '新故事',
         description: text,
@@ -80,7 +81,8 @@ export async function runGenerateStoryFromPremise({
         style: storyStyle || undefined,
         type: storyType || undefined,
         episode_count: storyEpisodeCount || 1,
-        title: scriptTitle || undefined,
+        // 仅新建项目时携带标题；从剧集编辑页生成时绝不改名已有项目
+        ...(isNewProject ? { title: scriptTitle || undefined } : {}),
         summary: text,
         genre: storyType || undefined,
         drama_style: generationStyle || undefined,
@@ -102,24 +104,39 @@ export async function runGenerateStoryFromPremise({
         return { ok: false, error: pollRes?.error || '剧本生成失败' }
       }
 
-      savedCurrentEpisodeNumber.value = 1
-
-      if (!skipPostLoad) {
-        await loadDrama()
-
-        const firstEp = (store.drama?.episodes || [])[0]
-        if (firstEp) {
-          selectedEpisodeId.value = firstEp.id
-          onEpisodeSelect(firstEp.id)
-        }
-      }
-
       const parsedResult = typeof pollRes?.result === 'string'
         ? (() => { try { return JSON.parse(pollRes.result) } catch { return {} } })()
         : (pollRes?.result || {})
-      const n = (store.drama?.episodes || []).length || parsedResult.episode_count || 1
+      const generatedIds = Array.isArray(parsedResult.episode_ids) ? parsedResult.episode_ids : []
+      const generatedNumbers = Array.isArray(parsedResult.episode_numbers) ? parsedResult.episode_numbers : []
+      // 只统计本次追加的集数，而不是项目历史总集数
+      const n = Number(parsedResult.appended_count ?? parsedResult.episode_count) || generatedIds.length || 1
+
+      let selectedNumber = generatedNumbers[0] ?? 1
       if (!skipPostLoad) {
-        ElMessage.success(n > 1 ? `剧本已生成，共 ${n} 集，已默认选中第1集` : '剧本已生成并已保存')
+        await loadDrama()
+
+        const episodes = store.drama?.episodes || []
+        const preferredId = parsedResult.first_episode_id ?? generatedIds[0]
+        let target = preferredId != null
+          ? episodes.find((ep) => Number(ep.id) === Number(preferredId))
+          : null
+        if (!target && generatedNumbers.length > 0) {
+          const firstNumber = Number(generatedNumbers[0])
+          target = episodes.find((ep) => Number(ep.episode_number) === firstNumber)
+        }
+        if (!target) target = episodes[0]
+        if (target) {
+          selectedEpisodeId.value = target.id
+          selectedNumber = target.episode_number ?? selectedNumber
+          savedCurrentEpisodeNumber.value = selectedNumber
+          onEpisodeSelect(target.id)
+        }
+      }
+      savedCurrentEpisodeNumber.value = selectedNumber
+
+      if (!skipPostLoad) {
+        ElMessage.success(n > 1 ? `剧本已生成，共 ${n} 集，已选中第${selectedNumber}集` : '剧本已生成并已保存')
       } else {
         ElMessage.success(n > 1 ? `剧本已生成，共 ${n} 集` : '剧本已生成并已保存')
       }

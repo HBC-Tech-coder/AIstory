@@ -2,6 +2,10 @@
 
 import { useEffect, useMemo, useState } from "react";
 import type { CharacterVoiceProfile, Session } from "@infiplot/types";
+import { chat } from "@infiplot/ai-client";
+import { parseJsonLoose } from "@/lib/engine/jsonParser";
+import { readStoredModelConfig, resolveStoredProviderConfig } from "@/lib/clientModelConfig";
+import { preferSharedLocalModels, resolveSharedTextConfig } from "@/lib/local-models/client";
 import {
   getVisibleCharacterProfiles,
   type VisibleCharacterProfile,
@@ -326,7 +330,30 @@ function CharacterNameEditor({
     setBusy(true);
     setFeedback("AI 起名预计消耗少量文本额度");
     try {
-      const response = await fetch("/api/character-names", {
+      const personal = preferSharedLocalModels() ? null : readStoredModelConfig();
+      const textConfig = personal
+        ? resolveStoredProviderConfig(personal, "text")
+        : await resolveSharedTextConfig();
+      let data: { candidates?: NameCandidate[]; fallback?: boolean };
+      if (textConfig) {
+        const raw = await chat(textConfig, [
+          { role: "system", content: 'Create varied fictional character names matching the supplied locale, culture, gender and surname lock. Avoid existing names. Return JSON only: {"candidates":[{"name":"...","meaning":"short phrase"}]}. Do not include markup or titles.' },
+          { role: "user", content: JSON.stringify({ locale, culture, gender, role, description, surnameLock: surnameLock || undefined, existingNames, count: 6 }) },
+        ], { temperature: 0.95, tag: "character-name-candidates" });
+        const parsed = parseJsonLoose<{ candidates?: unknown }>(raw);
+        const candidates: NameCandidate[] = [];
+        for (const item of Array.isArray(parsed?.candidates) ? parsed.candidates : []) {
+          if (!item || typeof item !== "object" || typeof item.name !== "string") continue;
+          const name = sanitizeCharacterName(item.name);
+          if (!name || [...existingNames, ...candidates.map((entry) => entry.name)].some((other) => areNamesTooSimilar(name, other))) continue;
+          candidates.push({ name, source: "ai", generatorVersion: "ai-name-v1", locale: locale ?? "zh", culture,
+            ...(typeof item.meaning === "string" ? { meaning: item.meaning.trim().slice(0, 80) } : {}) });
+          if (candidates.length === 6) break;
+        }
+        data = { candidates };
+      } else {
+        if (preferSharedLocalModels()) throw new Error("本机共享文本模型暂不可用");
+        const response = await fetch("/api/character-names", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -344,7 +371,8 @@ function CharacterNameEditor({
         }),
       });
       if (!response.ok) throw new Error("AI naming unavailable");
-      const data = await response.json() as { candidates?: NameCandidate[]; fallback?: boolean };
+        data = await response.json() as { candidates?: NameCandidate[]; fallback?: boolean };
+      }
       const valid = (data.candidates || []).filter((candidate) =>
         !!sanitizeCharacterName(candidate.name)
         && !existingNames.some((name) => areNamesTooSimilar(candidate.name, name)),

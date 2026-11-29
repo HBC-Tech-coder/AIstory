@@ -1,17 +1,11 @@
 import "server-only";
 
 import { randomBytes as nodeRandomBytes } from "node:crypto";
-import {
-  LINGHAO_PASSPORT_V4_PRODUCTION_CALLBACK,
-  LINGHAO_PASSPORT_V4_PRODUCTION_CLIENT_ID,
-  LINGHAO_PASSPORT_V4_PRODUCTION_ISSUER,
-  LINGHAO_PASSPORT_V4_PRODUCTION_ORIGIN,
-  LINGHAO_PASSPORT_V4_PRODUCTION_POST_LOGOUT,
-  LINGHAO_PASSPORT_V4_PRODUCTION_SCOPES,
-} from "./linghaoPassportV4ProductionPublic";
+import { LINGHAO_PASSPORT_V4_PRODUCTION_REGISTRATION } from "./linghaoPassportV4ProductionContract";
+import { LINGHAO_PASSPORT_V4_ISOLATED_TEST_REGISTRATION } from "./linghaoPassportV4IsolatedTestContract";
 import {
   LINGHAO_PASSPORT_V4_ACCOUNT_NAMESPACE,
-  deriveLinghaoPassportV4PrincipalKey,
+  deriveLinghaoPassportV4PrincipalKeyForExactRegistration,
   linghaoPassportV4PublicAccount,
   type LinghaoPassportV4ProductSession,
   type LinghaoPassportV4ProductSessionRead,
@@ -27,6 +21,7 @@ import {
   safeLinghaoPassportV4HashEqual,
   type LinghaoPassportV4CommitCallbackResult,
   type LinghaoPassportV4CommitRefreshResult,
+  type LinghaoPassportV4DurableAuthority,
 } from "./linghaoPassportV4DurableAuthority";
 import {
   openLinghaoPassportV4State,
@@ -40,7 +35,6 @@ import {
   type LinghaoPassportV4RandomBytes,
   type LinghaoPassportV4AuthenticationResult,
 } from "./linghaoPassportV4Oidc";
-import type { LinghaoPassportV4ProductionMaterials } from "./linghaoPassportV4ProductionLoader";
 
 export type LinghaoPassportV4ProductionAction =
   | "capabilities"
@@ -51,13 +45,153 @@ export type LinghaoPassportV4ProductionAction =
   | "logout"
   | "logged-out";
 
+type StartFailureStage =
+  | "unhandled"
+  | "reserve_failed"
+  | "authorization_url_failed"
+  | "cancel_start_failed";
+
+function startFailure(stage: StartFailureStage): void {
+  // Only a fixed stage is logged. Never include request data, URLs, cookies,
+  // OAuth state, upstream errors, identities or credentials.
+  try {
+    console.warn(JSON.stringify({ event: "linghao_passport_v4_start_failure", stage }));
+  } catch {
+    // Logging must not alter admission or rollback.
+  }
+}
+
+/**
+ * Exact public tuple a server instance is allowed to run. Only the two frozen
+ * registrations below are accepted; nothing is normalized or defaulted from an
+ * unvalidated value.
+ */
+export type LinghaoPassportV4ServerRegistration = Readonly<{
+  version: "production-v1" | "isolated-test-v1";
+  publicOrigin: string;
+  issuer: string;
+  clientId: string;
+  redirectUri: string;
+  postLogoutRedirectUri: string;
+  scopes: readonly string[];
+}>;
+
+/**
+ * Material fields the server actually consumes. The production and isolated
+ * test loaders both satisfy this shape; no other configuration field is read.
+ */
+export type LinghaoPassportV4ServerMaterials = Readonly<{
+  configuration: Readonly<{
+    proxyRequestOrigin: string;
+    ingressRateBucketHeader: string;
+  }>;
+  clientSecret: string;
+  stateSealKey: Uint8Array;
+  authority: LinghaoPassportV4DurableAuthority;
+}>;
+
 export type LinghaoPassportV4ProductionServerOptions = Readonly<{
-  materials: LinghaoPassportV4ProductionMaterials;
+  materials: LinghaoPassportV4ServerMaterials;
   publicEntry: boolean;
+  /** Exact public registration; defaults to the production-v1 tuple. */
+  registration?: LinghaoPassportV4ServerRegistration;
   fetch?: LinghaoPassportV4Fetch;
+  /** Test-profile override only; production callers keep the OIDC default. */
+  oidcRequestTimeoutMs?: number;
   now?: () => number;
   randomBytes?: LinghaoPassportV4RandomBytes;
 }>;
+
+const EXACT_REGISTRATIONS: readonly LinghaoPassportV4ServerRegistration[] =
+  Object.freeze([
+    Object.freeze({
+      version: LINGHAO_PASSPORT_V4_PRODUCTION_REGISTRATION.version,
+      publicOrigin: LINGHAO_PASSPORT_V4_PRODUCTION_REGISTRATION.publicOrigin,
+      issuer: LINGHAO_PASSPORT_V4_PRODUCTION_REGISTRATION.issuer,
+      clientId: LINGHAO_PASSPORT_V4_PRODUCTION_REGISTRATION.clientId,
+      redirectUri: LINGHAO_PASSPORT_V4_PRODUCTION_REGISTRATION.redirectUri,
+      postLogoutRedirectUri:
+        LINGHAO_PASSPORT_V4_PRODUCTION_REGISTRATION.postLogoutRedirectUri,
+      scopes: Object.freeze([
+        ...LINGHAO_PASSPORT_V4_PRODUCTION_REGISTRATION.scopes,
+      ]),
+    }),
+    Object.freeze({
+      version: LINGHAO_PASSPORT_V4_ISOLATED_TEST_REGISTRATION.version,
+      publicOrigin:
+        LINGHAO_PASSPORT_V4_ISOLATED_TEST_REGISTRATION.publicOrigin,
+      issuer: LINGHAO_PASSPORT_V4_ISOLATED_TEST_REGISTRATION.issuer,
+      clientId: LINGHAO_PASSPORT_V4_ISOLATED_TEST_REGISTRATION.clientId,
+      redirectUri:
+        LINGHAO_PASSPORT_V4_ISOLATED_TEST_REGISTRATION.redirectUri,
+      postLogoutRedirectUri:
+        LINGHAO_PASSPORT_V4_ISOLATED_TEST_REGISTRATION.postLogoutRedirectUri,
+      scopes: Object.freeze([
+        ...LINGHAO_PASSPORT_V4_ISOLATED_TEST_REGISTRATION.scopes,
+      ]),
+    }),
+  ]);
+
+const REGISTRATION_TUPLE_KEYS = [
+  "version",
+  "publicOrigin",
+  "issuer",
+  "clientId",
+  "redirectUri",
+  "postLogoutRedirectUri",
+] as const;
+
+function rejectRegistration(): never {
+  throw new Error("linghao_passport_v4_registration_rejected");
+}
+
+function registrationMatches(
+  record: Record<string, unknown>,
+  expected: LinghaoPassportV4ServerRegistration,
+): boolean {
+  for (const key of REGISTRATION_TUPLE_KEYS) {
+    if (record[key] !== expected[key]) return false;
+  }
+  const scopes = record.scopes;
+  return (
+    Array.isArray(scopes) &&
+    scopes.length === expected.scopes.length &&
+    scopes.every((scope, index) => scope === expected.scopes[index])
+  );
+}
+
+/**
+ * Rejects any registration that is not one of the two exact frozen tuples
+ * before the OIDC client is constructed.
+ */
+export function assertLinghaoPassportV4ServerRegistration(
+  value: unknown,
+): LinghaoPassportV4ServerRegistration {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    rejectRegistration();
+  }
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) {
+    rejectRegistration();
+  }
+  const keys = Object.keys(value as object);
+  if (keys.length > 32) rejectRegistration();
+  const record: Record<string, unknown> = Object.create(null);
+  for (const key of keys) {
+    if (["__proto__", "constructor", "prototype"].includes(key)) {
+      rejectRegistration();
+    }
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    if (!descriptor || !descriptor.enumerable || !("value" in descriptor)) {
+      rejectRegistration();
+    }
+    record[key] = descriptor.value;
+  }
+  for (const expected of EXACT_REGISTRATIONS) {
+    if (registrationMatches(record, expected)) return expected;
+  }
+  return rejectRegistration();
+}
 
 const OPAQUE = /^[A-Za-z0-9_-]{43}$/;
 const HASH = /^[a-f0-9]{64}$/;
@@ -78,6 +212,18 @@ const PATHS: Record<LinghaoPassportV4ProductionAction, string> = {
   logout: "/api/auth/linghao-passport-v4/logout",
   "logged-out": "/api/auth/linghao-passport-v4/logged-out",
 };
+
+type CallbackFailureStage =
+  | "invalid_query" | "transaction_cookie_unavailable" | "family_cookie_unavailable"
+  | "invalid_state" | "completed_session_unavailable" | "authority_missing"
+  | "authority_expired" | "authority_state_mismatch" | "authority_terminal"
+  | "family_mismatch" | "token_exchange_failed" | "unhandled";
+
+/** Fixed-shape diagnostics only; never log callback URL, state, code, cookies or identity. */
+function callbackFailure(stage: CallbackFailureStage): void {
+  try { console.warn(JSON.stringify({ event: "linghao_passport_v4_callback_failure", stage })); }
+  catch { /* Logging never changes authentication. */ }
+}
 
 function headers(contentType = true): Headers {
   const output = new Headers({
@@ -174,8 +320,10 @@ async function emptyLogoutBody(request: Request): Promise<boolean> {
 }
 
 export class LinghaoPassportV4ProductionServer {
-  private readonly materials: LinghaoPassportV4ProductionMaterials;
+  private readonly materials: LinghaoPassportV4ServerMaterials;
   private readonly publicEntry: boolean;
+  private readonly registration: LinghaoPassportV4ServerRegistration;
+  private readonly mode: "production" | "isolated-test";
   private readonly now: () => number;
   private readonly randomBytes: LinghaoPassportV4RandomBytes;
   private readonly oidc: LinghaoPassportV4OidcClient;
@@ -183,19 +331,29 @@ export class LinghaoPassportV4ProductionServer {
   constructor(options: LinghaoPassportV4ProductionServerOptions) {
     this.materials = options.materials;
     this.publicEntry = options.publicEntry;
+    // The exact injected tuple (or the frozen production-v1 default) is
+    // validated before the OIDC client exists. A mismatch throws here.
+    this.registration = assertLinghaoPassportV4ServerRegistration(
+      options.registration ?? LINGHAO_PASSPORT_V4_PRODUCTION_REGISTRATION,
+    );
+    this.mode =
+      this.registration.version === "isolated-test-v1"
+        ? "isolated-test"
+        : "production";
     this.now = options.now ?? Date.now;
     this.randomBytes = options.randomBytes ?? ((size) => new Uint8Array(nodeRandomBytes(size)));
     this.oidc = new LinghaoPassportV4OidcClient({
       config: {
-        issuer: LINGHAO_PASSPORT_V4_PRODUCTION_ISSUER,
-        clientId: LINGHAO_PASSPORT_V4_PRODUCTION_CLIENT_ID,
+        issuer: this.registration.issuer,
+        clientId: this.registration.clientId,
         clientSecret: options.materials.clientSecret,
-        publicOrigin: LINGHAO_PASSPORT_V4_PRODUCTION_ORIGIN,
-        redirectUri: LINGHAO_PASSPORT_V4_PRODUCTION_CALLBACK,
-        postLogoutRedirectUri: LINGHAO_PASSPORT_V4_PRODUCTION_POST_LOGOUT,
-        scopes: LINGHAO_PASSPORT_V4_PRODUCTION_SCOPES,
+        publicOrigin: this.registration.publicOrigin,
+        redirectUri: this.registration.redirectUri,
+        postLogoutRedirectUri: this.registration.postLogoutRedirectUri,
+        scopes: this.registration.scopes,
       },
       fetch: options.fetch ?? ((input, init) => globalThis.fetch(input, init)),
+      requestTimeoutMs: options.oidcRequestTimeoutMs,
       now: this.now,
       randomBytes: this.randomBytes,
       endpointPolicy: "production_https",
@@ -210,7 +368,7 @@ export class LinghaoPassportV4ProductionServer {
       switch (action) {
         case "capabilities":
           if (request.method !== "GET" || url.search) return json({ error: "invalid_request" }, 400);
-          return json({ enabled: true, mode: "production", publicEntry: this.publicEntry }, 200);
+          return json({ enabled: true, mode: this.mode, publicEntry: this.publicEntry }, 200);
         case "start":
           return await this.start(request, url);
         case "callback":
@@ -225,6 +383,8 @@ export class LinghaoPassportV4ProductionServer {
           return await this.loggedOut(request, url);
       }
     } catch {
+      if (action === "callback") callbackFailure("unhandled");
+      if (action === "start") startFailure("unhandled");
       return json({ error: "temporarily_unavailable" }, 503);
     }
   }
@@ -282,12 +442,12 @@ export class LinghaoPassportV4ProductionServer {
   }
 
   private requestUrl(request: Request, pathname: string): URL | null {
-    if (request.headers.get("host") !== new URL(LINGHAO_PASSPORT_V4_PRODUCTION_ORIGIN).host) return null;
+    if (request.headers.get("host") !== new URL(this.registration.publicOrigin).host) return null;
     let url: URL;
     try { url = new URL(request.url); } catch { return null; }
     if (
       url.pathname !== pathname ||
-      (url.origin !== LINGHAO_PASSPORT_V4_PRODUCTION_ORIGIN &&
+      (url.origin !== this.registration.publicOrigin &&
         url.origin !== this.materials.configuration.proxyRequestOrigin) ||
       url.username || url.password
     ) return null;
@@ -295,7 +455,7 @@ export class LinghaoPassportV4ProductionServer {
   }
 
   private sameOriginPost(request: Request): boolean {
-    return request.headers.get("origin") === LINGHAO_PASSPORT_V4_PRODUCTION_ORIGIN
+    return request.headers.get("origin") === this.registration.publicOrigin
       && request.headers.get("sec-fetch-site") === "same-origin";
   }
 
@@ -331,10 +491,10 @@ export class LinghaoPassportV4ProductionServer {
     const trustedBucket = request.headers.get(this.materials.configuration.ingressRateBucketHeader);
     if (!trustedBucket || !HASH.test(trustedBucket)) return json({ error: "temporarily_unavailable" }, 503);
     const existingFamily = readCookie(request, LINGHAO_PASSPORT_V4_FAMILY_COOKIE);
-    const familyRaw = existingFamily.state === "present" ? existingFamily.value : this.opaque();
+    let familyRaw = existingFamily.state === "present" ? existingFamily.value : this.opaque();
     const transactionRaw = this.opaque();
     const secrets = createLinghaoPassportV4AuthorizationSecrets(this.randomBytes);
-    const familyHash = this.hash("family_cookie", familyRaw);
+    let familyHash = this.hash("family_cookie", familyRaw);
     const transactionHash = this.hash("transaction_cookie", transactionRaw);
     const stateHash = this.hash("oidc_state", secrets.state);
     const nonceHash = this.hash("oidc_nonce", secrets.nonce);
@@ -344,20 +504,44 @@ export class LinghaoPassportV4ProductionServer {
       nonce: secrets.nonce,
       codeVerifier: secrets.codeVerifier,
     });
-    const reserved = await this.materials.authority.reserveStart({
-      familyHash,
-      transactionHash,
-      stateHash,
-      nonceHash,
-      rateBucketHash: this.hash("rate_bucket", trustedBucket),
-      verifierEnvelope,
-    });
+    const reserve = async (currentFamilyHash: string) => {
+      try {
+        return await this.materials.authority.reserveStart({
+          familyHash: currentFamilyHash,
+          transactionHash,
+          stateHash,
+          nonceHash,
+          rateBucketHash: this.hash("rate_bucket", trustedBucket),
+          verifierEnvelope,
+        });
+      } catch {
+        startFailure("reserve_failed");
+        return null;
+      }
+    };
+    let reserved = await reserve(familyHash);
+    if (reserved?.status === "family_unavailable" && existingFamily.state === "present") {
+      // The exact SQL family-unavailable rejection is definitive and rolled
+      // back. Keep its revoked/expired tombstone and create one fresh family.
+      // Reuse the same transaction ID only after that definitive rejection.
+      familyRaw = this.opaque();
+      familyHash = this.hash("family_cookie", familyRaw);
+      reserved = await reserve(familyHash);
+    }
+    if (!reserved || reserved.status === "family_unavailable") {
+      return json({ error: "temporarily_unavailable" }, 503);
+    }
     if (reserved.status === "rate_limited") return json({ error: "rate_limited" }, 429);
     let authorizationUrl: string;
     try {
       authorizationUrl = await this.oidc.createAuthorizationUrl(secrets);
     } catch {
-      await this.materials.authority.cancelStart(transactionHash);
+      startFailure("authorization_url_failed");
+      try {
+        await this.materials.authority.cancelStart(transactionHash);
+      } catch {
+        startFailure("cancel_start_failed");
+      }
       return json({ error: "temporarily_unavailable" }, 503);
     }
     return json({ authorizationUrl }, 200, [
@@ -393,10 +577,15 @@ export class LinghaoPassportV4ProductionServer {
     const transactionCookie = readCookie(request, LINGHAO_PASSPORT_V4_TRANSACTION_COOKIE);
     const familyCookie = readCookie(request, LINGHAO_PASSPORT_V4_FAMILY_COOKIE);
     if (!query || transactionCookie.state !== "present" || familyCookie.state !== "present") {
-      return redirect(`${LINGHAO_PASSPORT_V4_PRODUCTION_POST_LOGOUT}?status=failed`, [clearTransaction]);
+      callbackFailure(!query ? "invalid_query" : transactionCookie.state !== "present"
+        ? "transaction_cookie_unavailable" : "family_cookie_unavailable");
+      return redirect(`${this.registration.postLogoutRedirectUri}?status=failed`, [clearTransaction]);
     }
     const stateRaw = query.get("state")!;
-    if (!OPAQUE.test(stateRaw)) return redirect(`${LINGHAO_PASSPORT_V4_PRODUCTION_POST_LOGOUT}?status=failed`, [clearTransaction]);
+    if (!OPAQUE.test(stateRaw)) {
+      callbackFailure("invalid_state");
+      return redirect(`${this.registration.postLogoutRedirectUri}?status=failed`, [clearTransaction]);
+    }
     const transactionHash = this.hash("transaction_cookie", transactionCookie.value);
     const consumed = await this.materials.authority.consumeCallback(transactionHash, this.hash("oidc_state", stateRaw));
     if (consumed.status === "completed") {
@@ -409,19 +598,21 @@ export class LinghaoPassportV4ProductionServer {
           this.hash("family_cookie", familyCookie.value),
         )
       ) {
-        return redirect(`${LINGHAO_PASSPORT_V4_PRODUCTION_POST_LOGOUT}?status=failed`, [clearTransaction]);
+        callbackFailure("completed_session_unavailable");
+        return redirect(`${this.registration.postLogoutRedirectUri}?status=failed`, [clearTransaction]);
       }
       const maxAge = Math.max(
         1,
         Math.min(3600, Math.floor((existing.expiresAtMs - this.now()) / 1000)),
       );
-      return redirect(`${LINGHAO_PASSPORT_V4_PRODUCTION_POST_LOGOUT}?status=authenticated`, [
+      return redirect(`${this.registration.postLogoutRedirectUri}?status=authenticated`, [
         clearTransaction,
         cookie(LINGHAO_PASSPORT_V4_PRODUCT_SESSION_COOKIE, sessionRaw, maxAge),
       ]);
     }
     if (consumed.status !== "accepted" || !safeLinghaoPassportV4HashEqual(consumed.familyHash, this.hash("family_cookie", familyCookie.value))) {
-      return redirect(`${LINGHAO_PASSPORT_V4_PRODUCTION_POST_LOGOUT}?status=failed`, [clearTransaction]);
+      callbackFailure(consumed.status === "rejected" ? `authority_${consumed.reason}` : "family_mismatch");
+      return redirect(`${this.registration.postLogoutRedirectUri}?status=failed`, [clearTransaction]);
     }
     const transaction = exactObject(this.open("authorization_transaction", transactionHash, consumed.verifierEnvelope),
       ["schema", "state", "nonce", "codeVerifier"]);
@@ -432,11 +623,11 @@ export class LinghaoPassportV4ProductionServer {
       typeof transaction.codeVerifier !== "string" ||
       !safeLinghaoPassportV4HashEqual(consumed.nonceHash, this.hash("oidc_nonce", transaction.nonce)) ||
       query.has("error") ||
-      (query.has("iss") && query.get("iss") !== LINGHAO_PASSPORT_V4_PRODUCTION_ISSUER)
-    ) return redirect(`${LINGHAO_PASSPORT_V4_PRODUCTION_POST_LOGOUT}?status=failed`, [clearTransaction]);
+      (query.has("iss") && query.get("iss") !== this.registration.issuer)
+    ) return redirect(`${this.registration.postLogoutRedirectUri}?status=failed`, [clearTransaction]);
     const code = query.get("code");
     if (!code || code.length > 4096 || /[\u0000-\u001f\u007f]/.test(code)) {
-      return redirect(`${LINGHAO_PASSPORT_V4_PRODUCTION_POST_LOGOUT}?status=failed`, [clearTransaction]);
+      return redirect(`${this.registration.postLogoutRedirectUri}?status=failed`, [clearTransaction]);
     }
     let authentication: LinghaoPassportV4AuthenticationResult;
     try {
@@ -446,11 +637,12 @@ export class LinghaoPassportV4ProductionServer {
         codeVerifier: transaction.codeVerifier,
       });
     } catch {
-      return redirect(`${LINGHAO_PASSPORT_V4_PRODUCTION_POST_LOGOUT}?status=failed`, [clearTransaction]);
+      callbackFailure("token_exchange_failed");
+      return redirect(`${this.registration.postLogoutRedirectUri}?status=failed`, [clearTransaction]);
     }
     const sessionRaw = this.opaque();
     const sessionHash = this.hash("session_cookie", sessionRaw);
-    const principalKey = deriveLinghaoPassportV4PrincipalKey(
+    const principalKey = deriveLinghaoPassportV4PrincipalKeyForExactRegistration(
       authentication.identity.issuer,
       authentication.identity.clientId,
       authentication.identity.subject,
@@ -505,16 +697,16 @@ export class LinghaoPassportV4ProductionServer {
     }
     if (committed === null) {
       await this.revokeMinted(authentication.tokens.accessToken, refreshToken);
-      return redirect(`${LINGHAO_PASSPORT_V4_PRODUCTION_POST_LOGOUT}?status=failed`, [clearTransaction]);
+      return redirect(`${this.registration.postLogoutRedirectUri}?status=failed`, [clearTransaction]);
     }
     await this.drainRevocations(16);
     if (committed.status !== "committed" && committed.status !== "replayed") {
       if (committed.status === "rejected") await this.revokeMinted(authentication.tokens.accessToken, refreshToken);
-      return redirect(`${LINGHAO_PASSPORT_V4_PRODUCTION_POST_LOGOUT}?status=failed`, [clearTransaction]);
+      return redirect(`${this.registration.postLogoutRedirectUri}?status=failed`, [clearTransaction]);
     }
     const canonicalSession = this.sessionFromEnvelope(transactionHash, committed.sessionResultEnvelope);
     const maxAge = Math.max(1, Math.min(3600, Math.floor((committed.absoluteExpiresAtMs - this.now()) / 1000)));
-    return redirect(`${LINGHAO_PASSPORT_V4_PRODUCTION_POST_LOGOUT}?status=authenticated`, [
+    return redirect(`${this.registration.postLogoutRedirectUri}?status=authenticated`, [
       clearTransaction,
       cookie(LINGHAO_PASSPORT_V4_PRODUCT_SESSION_COOKIE, canonicalSession, maxAge),
     ]);
@@ -664,7 +856,7 @@ export class LinghaoPassportV4ProductionServer {
       return json({ error: "logout_unavailable" }, 503);
     }
     if (familyCookie.state === "absent" && sessionCookie.state === "absent") {
-      return redirect(`${LINGHAO_PASSPORT_V4_PRODUCTION_POST_LOGOUT}?status=logged-out`, [
+      return redirect(`${this.registration.postLogoutRedirectUri}?status=logged-out`, [
         clearCookie(LINGHAO_PASSPORT_V4_FAMILY_COOKIE),
         clearCookie(LINGHAO_PASSPORT_V4_TRANSACTION_COOKIE),
         clearCookie(LINGHAO_PASSPORT_V4_PRODUCT_SESSION_COOKIE),
@@ -706,7 +898,7 @@ export class LinghaoPassportV4ProductionServer {
       }
     }
     const outcome = await this.materials.authority.consumeLogoutResult(receiptHash, stateHash, false);
-    return redirect(`${LINGHAO_PASSPORT_V4_PRODUCTION_POST_LOGOUT}?status=logged-out&revocation=${outcome.status === "consumed" && outcome.revocationConfirmed ? "confirmed" : "unconfirmed"}`, [
+    return redirect(`${this.registration.postLogoutRedirectUri}?status=logged-out&revocation=${outcome.status === "consumed" && outcome.revocationConfirmed ? "confirmed" : "unconfirmed"}`, [
       ...clears,
       clearCookie(LINGHAO_PASSPORT_V4_LOGOUT_COOKIE),
     ]);

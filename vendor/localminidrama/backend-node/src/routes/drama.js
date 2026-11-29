@@ -108,6 +108,22 @@ function saveCharacters(db, log) {
 function saveEpisodes(db, log) {
   return (req, res) => {
     const body = req.body || {};
+    const mode = body.mode;
+    // 显式追加：忽略浏览器编号，只追加新行，返回实际插入的 id/编号。
+    if (mode === 'append') {
+      try {
+        const episodes = dramaService.appendEpisodes(db, log, req.params.id, body);
+        if (!episodes) return response.notFound(res, '剧本不存在');
+        return response.success(res, { message: '添加成功', episodes });
+      } catch (err) {
+        log.error('Append episodes failed', { error: err.message });
+        return response.badRequest(res, err.message || '添加失败');
+      }
+    }
+    // 未知模式直接拒绝，避免调用方误以为走了追加语义。
+    if (mode !== undefined && mode !== null && mode !== '') {
+      return response.badRequest(res, `不支持的分集保存模式: ${mode}`);
+    }
     if (!Array.isArray(body.episodes)) return response.badRequest(res, 'episodes 必填且为数组');
     const ok = dramaService.saveEpisodes(db, log, req.params.id, body);
     if (!ok) return response.notFound(res, '剧本不存在');

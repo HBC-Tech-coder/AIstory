@@ -16,8 +16,22 @@ export const dramaAPI = {
   delete(id) {
     return request.delete(`/dramas/${id}`)
   },
-  saveEpisodes(id, episodes) {
-    return request.put(`/dramas/${id}/episodes`, { episodes })
+  // 普通保存只提交目标分集；显式删除通过第三个参数的 deleted_episode_ids 传递。
+  // 兼容旧调用：saveEpisodes(id, episodes) 的请求体保持不变。
+  saveEpisodes(id, episodes, options) {
+    const body = { episodes }
+    const deletedIds = options?.deleted_episode_ids ?? options?.deletedEpisodeIds
+    if (Array.isArray(deletedIds) && deletedIds.length > 0) {
+      body.deleted_episode_ids = deletedIds
+    }
+    return request.put(`/dramas/${id}/episodes`, body)
+  },
+  // 显式追加：只新增分集，编号由后端事务内重新分配，返回实际插入的 id/编号。
+  appendEpisodes(id, episodes) {
+    return request.put(`/dramas/${id}/episodes`, {
+      mode: 'append',
+      episodes: Array.isArray(episodes) ? episodes : []
+    })
   },
   saveCharacters(id, data) {
     return request.put(`/dramas/${id}/characters`, data)

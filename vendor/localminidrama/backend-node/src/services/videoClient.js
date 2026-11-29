@@ -2,6 +2,7 @@
 const fs = require('fs');
 const path = require('path');
 const aiConfigService = require('./aiConfigService');
+const { canonicalModelId } = require('./videoOutputPolicy');
 const { flattenModelIds, pickModelId, ARK_RETIRED_VIDEO_MODELS } = require('./modelId');
 let sharp; try { sharp = require('sharp'); } catch (_) { sharp = null; }
 const { uploadLocalImageToProxy, uploadToImageProxy } = require('./uploadService');
@@ -995,14 +996,34 @@ function parseKlingOmniPollVideoUrl(data) {
 }
 
 // ??????????????????listConfigs ?? is_default DESC, priority DESC ??
-function getDefaultVideoConfig(db, preferredModel) {
+function configHasModel(config, model) {
+  const models = Array.isArray(config?.model) ? config.model : (config?.model != null ? [config.model] : []);
+  const target = canonicalModelId(model);
+  return models.some((m) => canonicalModelId(m) === target);
+}
+
+/**
+ * 选择视频配置。
+ * @param {object} db
+ * @param {string} [preferredModel] 请求/记录中的模型
+ * @param {number|string} [exactConfigId] 可选：按已持久化的 ai_config_id 精确 pin。
+ *   给出时只允许该 active 配置，且若指定 model 必须在其模型列表中，绝不 fallback 到别的配置/key。
+ */
+function getDefaultVideoConfig(db, preferredModel, exactConfigId) {
   const configs = aiConfigService.listConfigs(db, 'video');
   const active = configs.filter((c) => c.is_active);
   if (active.length === 0) return null;
+  if (exactConfigId != null && String(exactConfigId).trim() !== '') {
+    const id = Number(exactConfigId);
+    if (!Number.isFinite(id)) return null;
+    const pinned = active.find((c) => Number(c.id) === id);
+    if (!pinned) return null;
+    if (preferredModel && !configHasModel(pinned, preferredModel)) return null;
+    return pinned;
+  }
   if (preferredModel) {
     for (const c of active) {
-      const models = Array.isArray(c.model) ? c.model : (c.model != null ? [c.model] : []);
-      if (models.includes(preferredModel)) return c;
+      if (configHasModel(c, preferredModel)) return c;
     }
   }
   const defaultOne = active.find((c) => c.is_default);
@@ -1190,8 +1211,14 @@ function getModelFromConfig(config, preferredModel) {
   const models = flattenModelIds(config?.model);
   const preferred = pickModelId(preferredModel);
   const fallback = pickModelId(config?.default_model);
-  if (preferred && models.includes(preferred)) return preferred;
-  if (fallback && models.includes(fallback)) return fallback;
+  if (preferred) {
+    const hit = models.find((m) => canonicalModelId(m) === canonicalModelId(preferred));
+    if (hit) return hit;
+  }
+  if (fallback) {
+    const hit = models.find((m) => canonicalModelId(m) === canonicalModelId(fallback));
+    if (hit) return hit;
+  }
   return models[0] || '';
 }
 
@@ -4041,9 +4068,14 @@ async function callVideoApi(db, log, opts) {
     storage_local_path,
     video_gen_id
   } = opts;
-  const config = getDefaultVideoConfig(db, preferredModel);
+  // 已持久化 ai_config_id 的任务（新高档任务）按配置 pin 恢复，绝不 fallback 到别的配置/key
+  const exactConfigId = opts.ai_config_id;
+  const config = getDefaultVideoConfig(db, preferredModel, exactConfigId);
   if (!config) {
-    throw new Error('???????????AI ?????? video ?????????');
+    if (exactConfigId != null && String(exactConfigId).trim() !== '') {
+      throw new Error('原视频配置已停用或模型已变更，无法继续该任务，请重新生成');
+    }
+    throw new Error('未配置视频服务，请先在 AI 配置中添加 video 服务');
   }
   const model = normalizeVolcModel(getModelFromConfig(config, preferredModel), config);
   const provider = (config.provider || '').toLowerCase();

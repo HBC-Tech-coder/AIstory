@@ -2,6 +2,7 @@ import "server-only";
 
 import { createHash, timingSafeEqual } from "node:crypto";
 import { LINGHAO_PASSPORT_V4_PRODUCTION_REGISTRATION } from "./linghaoPassportV4ProductionContract";
+import { LINGHAO_PASSPORT_V4_ISOLATED_TEST_REGISTRATION } from "./linghaoPassportV4IsolatedTestContract";
 import type { LinghaoPassportV4PublicAccount } from "./linghaoPassportV4ProductionPublic";
 import { LINGHAO_PASSPORT_V4_PRODUCT_SESSION_COOKIE } from "./linghaoPassportV4ProductionCookies";
 
@@ -63,6 +64,19 @@ function validSubject(subject: unknown): subject is string {
   );
 }
 
+function computePrincipalKey(
+  issuer: string,
+  clientId: string,
+  subject: string,
+): string {
+  return createHash("sha256")
+    .update(PRINCIPAL_DOMAIN, "utf8")
+    .update(lengthPrefix(issuer))
+    .update(lengthPrefix(clientId))
+    .update(lengthPrefix(subject))
+    .digest("hex");
+}
+
 export function deriveLinghaoPassportV4PrincipalKey(
   issuer: string,
   clientId: string,
@@ -76,12 +90,34 @@ export function deriveLinghaoPassportV4PrincipalKey(
   ) {
     reject();
   }
-  return createHash("sha256")
-    .update(PRINCIPAL_DOMAIN, "utf8")
-    .update(lengthPrefix(issuer))
-    .update(lengthPrefix(clientId))
-    .update(lengthPrefix(subject))
-    .digest("hex");
+  return computePrincipalKey(issuer, clientId, subject);
+}
+
+/**
+ * Exact-registration variant of the same principal derivation. It keeps the
+ * identical domain separator, hash construction, `passport_v4` account
+ * namespace and `passport_v4:<principal>` user id; only the two frozen
+ * registrations are accepted, so no new session or account type is created and
+ * the isolated test principal can never collide with the production one.
+ */
+export function deriveLinghaoPassportV4PrincipalKeyForExactRegistration(
+  issuer: string,
+  clientId: string,
+  subject: string,
+): string {
+  if (!validSubject(subject)) reject();
+  for (const registration of [
+    LINGHAO_PASSPORT_V4_PRODUCTION_REGISTRATION,
+    LINGHAO_PASSPORT_V4_ISOLATED_TEST_REGISTRATION,
+  ]) {
+    if (
+      safeEqual(issuer, registration.issuer) &&
+      safeEqual(clientId, registration.clientId)
+    ) {
+      return computePrincipalKey(issuer, clientId, subject);
+    }
+  }
+  return reject();
 }
 
 export function createLinghaoPassportV4ProductSessionCandidate(input: {

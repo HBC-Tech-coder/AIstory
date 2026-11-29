@@ -256,10 +256,12 @@ test("A1: cooldown and phone-only/external-login separation are preserved", () =
   has(modalSource, "PHONE_OTP_COOLDOWN_EVENT", "cooldown event");
   has(
     modalSource,
-    "!requirement && !phoneProofOnly && step === \"phone-input\" && (",
+    "!requirement && !phoneProofOnly ? (",
     "billing/external-login separation",
   );
-  has(modalSource, "<LinghaoPassportV4LoginBoundary>", "Passport capability boundary");
+  has(modalSource, ") : phoneLoginFields", "phone-only requirements keep the phone proof form");
+  has(modalSource, "<LinghaoPassportV4LoginBoundary", "Passport capability boundary");
+  has(modalSource, "onAuthenticated={() => onSuccess()}", "Passport success closes the modal");
   has(modalSource, "<AiUserLoginButton />", "legacy AIUser rollback entry");
 });
 

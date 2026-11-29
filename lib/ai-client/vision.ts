@@ -2,6 +2,7 @@ import OpenAI from "openai";
 import type { ProviderConfig } from "@infiplot/types";
 import { beginPlatformVisionRequest } from "../billing/platformCostEnvelope";
 import { normalizeBaseUrl } from "./normalizeUrl";
+import { createLocalSharedChatFetch } from "../local-models/client";
 
 const VISION_TIMEOUT_MS = 60_000;
 
@@ -68,6 +69,12 @@ export async function analyzeImageDataUrl(
     maxRetries: 0,
     timeout: VISION_TIMEOUT_MS,
     dangerouslyAllowBrowser: true,
+    // Shared same-origin proxy: map the SDK's `/chat/completions` request to
+    // the exact fixed /api/local-models/vision endpoint, strip auth, and let
+    // the normal OpenAI image_url JSON body through unchanged.
+    ...(typeof window !== "undefined"
+      ? { fetch: createLocalSharedChatFetch(config, "vision") ?? globalThis.fetch }
+      : {}),
   });
 
   const imagePart: VisionRequestContentPart = platformPlan

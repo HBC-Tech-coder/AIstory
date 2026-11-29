@@ -20,7 +20,9 @@ export async function GET(request: Request): Promise<Response> {
     return NextResponse.json({ error: "Forbidden" }, { status: 403 });
   }
   return NextResponse.json({
-    jobs: await getGenerationJobScheduler().list(),
+    jobs: (await getGenerationJobScheduler().list()).filter(
+      (job) => job.workflowId !== "scail2-v1",
+    ),
     scheduler: {
       gpuConcurrency: 1,
       coverage: "aistory_generation_jobs_only",
@@ -44,6 +46,9 @@ export async function POST(request: Request): Promise<Response> {
     }
     if (body.provider === "comfyui") {
       const input = body.input as ComfyUIGenerationJobInput;
+      if (input.scail2 || input.workflowId === "scail2-v1") {
+        return NextResponse.json({ error: "Use the project-scoped SCAIL2 route." }, { status: 403 });
+      }
       if (input.modality !== "image" && input.modality !== "video") {
         return NextResponse.json(
           { error: "Generation modality is invalid." },

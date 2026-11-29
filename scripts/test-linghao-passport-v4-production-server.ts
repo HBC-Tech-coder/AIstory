@@ -413,6 +413,108 @@ assert.deepEqual(await closedCapability.json(), { enabled: true, mode: "producti
 assert.equal((await closed.handle("start", post("/api/auth/linghao-passport-v4/start"))).status, 404);
 
 const server = new LinghaoPassportV4ProductionServer({ materials, publicEntry: true, fetch: provider.fetch, now: () => NOW });
+// Start failures expose only closed diagnostic stages. Neither the upstream
+// exception nor a transaction value may appear in a server log or response.
+const startWarnings: string[] = [];
+const originalWarn = console.warn;
+console.warn = (value: unknown) => { startWarnings.push(String(value)); };
+try {
+  const reserveFailure = new LinghaoPassportV4ProductionServer({
+    materials: {
+      ...materials,
+      authority: new Proxy(authority, {
+        get(target, property, receiver) {
+          if (property === "reserveStart") return async () => { throw new Error("private-reserve-error"); };
+          return Reflect.get(target, property, receiver);
+        },
+      }),
+    },
+    publicEntry: true,
+    fetch: provider.fetch,
+    now: () => NOW,
+  });
+  assert.equal((await reserveFailure.handle("start", post("/api/auth/linghao-passport-v4/start"))).status, 503);
+  const discoveryFailure = new LinghaoPassportV4ProductionServer({
+    materials,
+    publicEntry: true,
+    fetch: async () => new Response("private-discovery-error", { status: 503 }),
+    now: () => NOW,
+  });
+  assert.equal((await discoveryFailure.handle("start", post("/api/auth/linghao-passport-v4/start"))).status, 503);
+} finally {
+  console.warn = originalWarn;
+}
+assert.ok(startWarnings.some((entry) => entry === JSON.stringify({ event: "linghao_passport_v4_start_failure", stage: "reserve_failed" })));
+assert.ok(startWarnings.some((entry) => entry === JSON.stringify({ event: "linghao_passport_v4_start_failure", stage: "authorization_url_failed" })));
+assert.equal(startWarnings.some((entry) => /private-|state|code|token/.test(entry)), false);
+const retiredFamily = "o".repeat(43);
+let retiredReserveCalls = 0;
+const retiredAuthority = new Proxy(authority, {
+  get(target, property, receiver) {
+    if (property === "reserveStart") return async (input: LinghaoPassportV4ReserveStartInput) => {
+      retiredReserveCalls += 1;
+      if (retiredReserveCalls === 1) return { status: "family_unavailable" } as const;
+      return target.reserveStart(input);
+    };
+    return Reflect.get(target, property, receiver);
+  },
+});
+const retiredServer = new LinghaoPassportV4ProductionServer({
+  materials: { ...materials, authority: retiredAuthority },
+  publicEntry: true,
+  fetch: provider.fetch,
+  now: () => NOW,
+});
+const replaced = await retiredServer.handle("start", post("/api/auth/linghao-passport-v4/start",
+  `${LINGHAO_PASSPORT_V4_FAMILY_COOKIE}=${retiredFamily}`));
+assert.equal(replaced.status, 200);
+assert.equal(retiredReserveCalls, 2, "only the definitive retired-family result may be retried once");
+assert.notEqual(cookies(replaced).get(LINGHAO_PASSPORT_V4_FAMILY_COOKIE), retiredFamily);
+const replacedAuthorization = new URL((await replaced.json() as { authorizationUrl: string }).authorizationUrl);
+const staleCallback = await retiredServer.handle("callback", request(
+  `/api/auth/linghao-passport-v4/callback?code=old-code&state=${replacedAuthorization.searchParams.get("state")}`,
+  { cookie: `${LINGHAO_PASSPORT_V4_FAMILY_COOKIE}=${retiredFamily}; ${LINGHAO_PASSPORT_V4_TRANSACTION_COOKIE}=${cookies(replaced).get(LINGHAO_PASSPORT_V4_TRANSACTION_COOKIE)}` },
+));
+assert.match(staleCallback.headers.get("location") ?? "", /status=failed/);
+let persistentRejectedCalls = 0;
+const persistentRejectedAuthority = new Proxy(authority, {
+  get(target, property, receiver) {
+    if (property === "reserveStart") return async () => {
+      persistentRejectedCalls += 1;
+      return { status: "family_unavailable" } as const;
+    };
+    return Reflect.get(target, property, receiver);
+  },
+});
+const persistentRejectedServer = new LinghaoPassportV4ProductionServer({
+  materials: { ...materials, authority: persistentRejectedAuthority },
+  publicEntry: true,
+  fetch: provider.fetch,
+  now: () => NOW,
+});
+assert.equal((await persistentRejectedServer.handle("start", post("/api/auth/linghao-passport-v4/start",
+  `${LINGHAO_PASSPORT_V4_FAMILY_COOKIE}=${retiredFamily}`))).status, 503);
+assert.equal(persistentRejectedCalls, 2, "a second definitive rejection must stop");
+assert.equal((await persistentRejectedServer.handle("start", post("/api/auth/linghao-passport-v4/start"))).status, 503);
+assert.equal(persistentRejectedCalls, 3, "a fresh family cannot be rotated again");
+let rateLimitedCalls = 0;
+const rateLimitedServer = new LinghaoPassportV4ProductionServer({
+  materials: { ...materials, authority: new Proxy(authority, {
+    get(target, property, receiver) {
+      if (property === "reserveStart") return async () => {
+        rateLimitedCalls += 1;
+        return { status: "rate_limited" } as const;
+      };
+      return Reflect.get(target, property, receiver);
+    },
+  }) },
+  publicEntry: true,
+  fetch: provider.fetch,
+  now: () => NOW,
+});
+assert.equal((await rateLimitedServer.handle("start", post("/api/auth/linghao-passport-v4/start",
+  `${LINGHAO_PASSPORT_V4_FAMILY_COOKIE}=${retiredFamily}`))).status, 429);
+assert.equal(rateLimitedCalls, 1, "rotation must never bypass rate limiting");
 const hostile = new Request(`${LINGHAO_PASSPORT_V4_PRODUCTION_ORIGIN}/api/auth/linghao-passport-v4/capabilities`, {
   headers: { host: "evil.invalid" },
 });

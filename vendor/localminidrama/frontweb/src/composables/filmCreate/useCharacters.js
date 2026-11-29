@@ -333,6 +333,10 @@ export function useCharacters(deps) {
   }
 
   async function onGenerateCharacterImage(char) {
+    const previousImage = char.local_path || char.image_url || ''
+    let completed = false
+    let definitelyFailed = false
+    let finalMessage = '角色图片生成状态未确认，请刷新任务后查看，勿重复提交'
     char.errorMsg = ''
     char.error_msg = ''
     const meta = buildCharImageMeta(char)
@@ -343,27 +347,41 @@ export function useCharacters(deps) {
       const taskId = res?.image_generation?.task_id ?? res?.task_id
       if (taskId) {
         const pollRes = await pollTask(taskId, () => loadDrama(), meta)
-        if (pollRes?.status === 'failed') {
-          char.errorMsg = pollRes.error || '生成失败'
-        } else {
+        if (pollRes?.status === 'completed') {
+          completed = true
           ElMessage.success('角色图片已生成')
+        } else {
+          definitelyFailed = pollRes?.status === 'failed'
+          finalMessage = pollRes?.error || finalMessage
+          char.errorMsg = finalMessage
+          if (pollRes?.status !== 'failed') ElMessage.warning(finalMessage)
         }
       } else {
         await loadDrama()
-        await pollUntilResourceHasImage(() => {
+        const found = await pollUntilResourceHasImage(() => {
           const list = store.drama?.characters ?? store.currentEpisode?.characters ?? []
           const c = list.find((x) => Number(x.id) === Number(char.id))
-          return !!(c && (c.image_url || c.local_path))
+          const currentImage = c && (c.local_path || c.image_url || '')
+          return !!(currentImage && currentImage !== previousImage)
         })
-        ElMessage.success('角色图片已生成')
+        if (found) {
+          completed = true
+          ElMessage.success('角色图片已生成')
+        } else {
+          char.errorMsg = finalMessage
+          ElMessage.warning(finalMessage)
+        }
       }
     } catch (e) {
       console.error(e)
-      char.errorMsg = e.message || '生成失败'
-      ElMessage.error(e.message || '提交失败')
+      finalMessage = e.message || finalMessage
+      char.errorMsg = finalMessage
+      ElMessage.error(finalMessage)
     } finally {
       generatingCharIds.delete(char.id)
-      genStore.markDone(meta)
+      if (completed) genStore.markDone(meta)
+      else if (definitelyFailed) genStore.markFailed(meta, finalMessage)
+      else genStore.markUncertain(meta, finalMessage)
     }
   }
 

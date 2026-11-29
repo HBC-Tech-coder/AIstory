@@ -32,6 +32,41 @@ function unavailable(): never {
   throw new Error("LINGHAO_PASSPORT_V4_DURABLE_AUTHORITY_UNAVAILABLE");
 }
 
+type ReserveDiagnosticStage =
+  | "input_rejected"
+  | "posture_failed"
+  | "rpc_transport_failed"
+  | "rpc_family_unavailable"
+  | "rpc_payload_rejected"
+  | "rpc_rejected"
+  | "response_rejected";
+
+function reserveDiagnostic(stage: ReserveDiagnosticStage): void {
+  // A fixed enum only: no RPC payload, hash, cookie, URL, SQL text or identity.
+  try {
+    console.warn(JSON.stringify({ event: "linghao_passport_v4_reserve_diagnostic", stage }));
+  } catch {
+    // Diagnostics cannot change admission.
+  }
+}
+
+function reserveRpcFailure(error: unknown): ReserveDiagnosticStage {
+  if (error && typeof error === "object" && "message" in error) {
+    const message = (error as { message: unknown }).message;
+    if (isRetiredFamilyRejection(error)) return "rpc_family_unavailable";
+    if (message === "invalid reserve start payload" || message === "invalid reserve start values") {
+      return "rpc_payload_rejected";
+    }
+  }
+  return "rpc_rejected";
+}
+
+function isRetiredFamilyRejection(error: unknown): boolean {
+  return error !== null && typeof error === "object"
+    && "code" in error && (error as { code: unknown }).code === "P0001"
+    && "message" in error && (error as { message: unknown }).message === "family unavailable";
+}
+
 function record(value: unknown): Record<string, unknown> {
   if (
     !value ||
@@ -107,11 +142,43 @@ export function createLinghaoPassportV4DurableAuthority(
     assertReady: ready,
 
     async reserveStart(input: LinghaoPassportV4ReserveStartInput): Promise<LinghaoPassportV4ReserveStartResult> {
-      for (const value of [input.familyHash, input.transactionHash, input.stateHash, input.nonceHash, input.rateBucketHash]) {
-        assertLinghaoPassportV4DurableHash(value);
+      try {
+        for (const value of [input.familyHash, input.transactionHash, input.stateHash, input.nonceHash, input.rateBucketHash]) {
+          assertLinghaoPassportV4DurableHash(value);
+        }
+        assertLinghaoPassportV4StateEnvelope(input.verifierEnvelope);
+      } catch {
+        reserveDiagnostic("input_rejected");
+        throw new Error("LINGHAO_PASSPORT_V4_DURABLE_AUTHORITY_UNAVAILABLE");
       }
-      assertLinghaoPassportV4StateEnvelope(input.verifierEnvelope);
-      const output = record(await operation("aistory_linghao_passport_v4_reserve_start", { ...input }));
+      try {
+        await ready();
+      } catch {
+        reserveDiagnostic("posture_failed");
+        return unavailable();
+      }
+      let result: { data: unknown; error: unknown };
+      try {
+        result = await client.rpc("aistory_linghao_passport_v4_reserve_start", { request_payload: { ...input } });
+      } catch {
+        reserveDiagnostic("rpc_transport_failed");
+        return unavailable();
+      }
+      if (result.error) {
+        reserveDiagnostic(reserveRpcFailure(result.error));
+        // This exact SQL rejection rolls the entire reserve transaction back.
+        // The caller may replace only the retired browser family. A network
+        // error or any other SQL error remains uncertain and cannot be retried.
+        if (isRetiredFamilyRejection(result.error)) return { status: "family_unavailable" };
+        return unavailable();
+      }
+      let output: Record<string, unknown>;
+      try {
+        output = record(result.data);
+      } catch {
+        reserveDiagnostic("response_rejected");
+        return unavailable();
+      }
       if (output.status === "rate_limited" && Object.keys(output).length === 1) return { status: "rate_limited" };
       const accepted = exact(output, ["status", "expiresAtMs"]);
       if (accepted.status !== "reserved") unavailable();

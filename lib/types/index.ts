@@ -391,6 +391,20 @@ export type CharacterVoice =
       /** TTS model used at synth time, e.g. qwen3-tts-flash. */
       model: string;
       mimeType: string;
+    }
+  | {
+      /**
+       * Same-origin shared speech proxy. The voiceId is a provider preset name
+       * resolved locally from the character's structured voiceProfile (no
+       * network provision), and synthesis goes only to the fixed
+       * /api/local-models/speech endpoint. Never carries a real API key.
+       */
+      provider: "local_shared";
+      /** Provider preset voice id, e.g. "Chinese (Mandarin)_Gentleman". */
+      voiceId: string;
+      /** Speech model reported by the shared capabilities endpoint. */
+      model: string;
+      mimeType: string;
     };
 
 export type CharacterVoiceGender = "male" | "female" | "neutral";
@@ -847,7 +861,13 @@ export type TtsConfig = {
  *  when the server runs StepFun (saving Fast Origin Transfer bandwidth).
  *  `null` means no server-side TTS (silent). BYO client TTS takes precedence
  *  over this signal. */
-export type TtsProvider = "stepfun" | "xiaomi" | "bailian" | null;
+export type TtsProvider =
+  | "stepfun"
+  | "xiaomi"
+  | "bailian"
+  /** Same-origin shared speech proxy (/api/local-models/speech). */
+  | "local_shared"
+  | null;
 
 // /api/tts-provider — lightweight GET returning the server's TTS provider so
 // the client can shape beat-audio request bodies accordingly (see fetchBeatAudio

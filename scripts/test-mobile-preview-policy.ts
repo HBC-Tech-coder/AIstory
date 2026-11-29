@@ -10,8 +10,10 @@ import {
   resolvePreviewProgress,
   resolveRoleCard,
   rewriteDraftNotice,
+  searchMobileStories,
   withMobileReturnTo,
 } from "../lib/mobilePreviewPolicy";
+import { resolveSafeReturn } from "../lib/playerReviewPolicy";
 
 let failures = 0;
 function check(name: string, run: () => void): void {
@@ -48,6 +50,32 @@ check("withMobileReturnTo keeps locale-prefixed playable paths local", () => {
     withMobileReturnTo("/zh/play?card=m18"),
     "/zh/play?card=m18&returnTo=%2Fmobile",
   );
+});
+
+check("mobile navigation round trip keeps the canonical token and localized destination", () => {
+  for (const prefix of ["", "/en", "/ja"]) {
+    const href = withMobileReturnTo(`${prefix}/play?card=m18`);
+    const returnTo = new URL(href, "https://localhost").searchParams.get("returnTo");
+    assert.equal(returnTo, "/mobile");
+    const resolved = resolveSafeReturn({ returnTo, homeHref: prefix || "/", mobileHref: `${prefix}/mobile` });
+    assert.equal(resolved.href, `${prefix}/mobile`);
+    assert.equal(resolved.fromReturnTo, true);
+  }
+});
+
+check("catalog search filters real fields and preserves feed indexes", () => {
+  const catalog = [
+    { title: "雨夜同学会", outline: "沈知遥收到短信", subtitle: "悬疑剧集" },
+    { title: "AI Journey", outline: "探索世界", subtitle: "世界模型" },
+    { title: "午夜档案", outline: "在档案室寻找短信", subtitle: "推理" },
+  ];
+  assert.deepEqual(searchMobileStories(catalog, "短信").map(({ index }) => index), [0, 2]);
+  assert.deepEqual(searchMobileStories(catalog, "  短信  推理  ").map(({ index }) => index), [2]);
+  assert.deepEqual(searchMobileStories(catalog, "ＡＩ journey").map(({ index }) => index), [1]);
+  assert.deepEqual(searchMobileStories(catalog, "不存在"), []);
+  assert.deepEqual(searchMobileStories(catalog, " \t").map(({ index }) => index), [0, 1, 2]);
+  assert.equal(searchMobileStories(catalog, "推理")[0]?.story, catalog[2]);
+  assert.equal(catalog.length, 3);
 });
 
 check("withMobileReturnTo leaves unsafe hrefs untouched", () => {

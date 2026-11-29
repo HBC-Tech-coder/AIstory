@@ -570,6 +570,48 @@ export function AuthModal({
         ? t("auth.resendCode")
         : t("auth.sendCode");
 
+  const phoneLoginFields = (
+    <>
+      <div className="space-y-1.5 pr-2">
+        <h2 className="text-[16px] font-medium text-clay-900">
+          {t("auth.phoneLogin")}
+        </h2>
+        <p className="text-[12px] leading-relaxed text-clay-600">
+          {t("auth.registrationHint")}
+        </p>
+        <p className="text-[11px] leading-relaxed text-clay-500">
+          {t("auth.localProgressHint")}
+        </p>
+      </div>
+      <input
+        ref={phoneInputRef}
+        type="tel"
+        disabled={sendingOtp}
+        value={phone}
+        onChange={(event) => setPhone(event.target.value)}
+        onKeyDown={(event) =>
+          event.key === "Enter" && handleSendPhoneOtp()
+        }
+        placeholder={t("auth.phonePlaceholder")}
+        autoComplete="tel"
+        className="ui-input w-full rounded-md px-3.5 py-2.5 text-[13px]"
+      />
+      <button
+        type="button"
+        disabled={sendingOtp || cooldownRemaining > 0 || !phone.trim()}
+        onClick={handleSendPhoneOtp}
+        className="ui-button-primary w-full rounded-md px-4 py-2.5 text-[13px] font-medium disabled:opacity-50"
+      >
+        {sendCodeLabel}
+      </button>
+      {process.env.NODE_ENV !== "production" && (
+        <p className="text-[11px] leading-relaxed text-clay-500">
+          {t("auth.localSmsHint")}
+        </p>
+      )}
+    </>
+  );
+
   // Render nothing during SSR/first client paint; the portal is only created
   // after the mount effect has run and document.body is available.
   if (!hasMounted || typeof document === "undefined") return null;
@@ -614,14 +656,20 @@ export function AuthModal({
         }}
         role="dialog"
         aria-modal="true"
-        aria-label={t("auth.ariaLabel")}
+        aria-label={
+          requirement || phoneProofOnly
+            ? t("auth.ariaLabel")
+            : t("auth.loginOrRegister")
+        }
         tabIndex={-1}
       >
         {/* header */}
         <div className="flex shrink-0 items-center justify-between border-b border-clay-900/10 px-5 py-3.5">
           <div className="flex items-center gap-2 text-[11px] smallcaps text-clay-600">
             <i className="fa-solid fa-right-to-bracket text-[11px]" />
-            {t("auth.steps.phone")}
+            {requirement || phoneProofOnly
+              ? t("auth.steps.phone")
+              : t("auth.loginOrRegister")}
           </div>
           <button
             type="button"
@@ -645,11 +693,6 @@ export function AuthModal({
             WebkitOverflowScrolling: "touch",
           }}
         >
-          {!requirement && !phoneProofOnly && step === "phone-input" && (
-            <LinghaoPassportV4LoginBoundary>
-              <AiUserLoginButton />
-            </LinghaoPassportV4LoginBoundary>
-          )}
           {requirement && step !== "claim-result" && (
             <div className="rounded-md border border-ember-500/25 bg-ember-500/[0.07] px-3 py-2.5">
               <p className="text-[12px] font-medium text-ember-500">
@@ -676,47 +719,18 @@ export function AuthModal({
           )}
 
           {step === "phone-input" && (
-            <>
-              <div className="space-y-1.5 pr-2">
-                <h2 className="text-[16px] font-medium text-clay-900">
-                  {t("auth.phoneLogin")}
-                </h2>
-                <p className="text-[12px] leading-relaxed text-clay-600">
-                  {t("auth.registrationHint")}
-                </p>
-                <p className="text-[11px] leading-relaxed text-clay-500">
-                  {t("auth.localProgressHint")}
-                </p>
-              </div>
-              <input
-                ref={phoneInputRef}
-                type="tel"
-                disabled={sendingOtp}
-                value={phone}
-                onChange={(event) => setPhone(event.target.value)}
-                onKeyDown={(event) =>
-                  event.key === "Enter" && handleSendPhoneOtp()
-                }
-                placeholder={t("auth.phonePlaceholder")}
-                autoComplete="tel"
-                className="ui-input w-full rounded-md px-3.5 py-2.5 text-[13px]"
-              />
-              <button
-                type="button"
-                disabled={
-                  sendingOtp || cooldownRemaining > 0 || !phone.trim()
-                }
-                onClick={handleSendPhoneOtp}
-                className="ui-button-primary w-full rounded-md px-4 py-2.5 text-[13px] font-medium disabled:opacity-50"
+            !requirement && !phoneProofOnly ? (
+              // Ordinary login: when the exact Passport capability is enabled
+              // this boundary is the only action and it starts the official
+              // top-level popup directly. Pending capability never flashes the
+              // legacy phone/AIUser form; a disabled capability keeps it.
+              <LinghaoPassportV4LoginBoundary
+                onAuthenticated={() => onSuccess()}
               >
-                {sendCodeLabel}
-              </button>
-              {process.env.NODE_ENV !== "production" && (
-                <p className="text-[11px] leading-relaxed text-clay-500">
-                  {t("auth.localSmsHint")}
-                </p>
-              )}
-            </>
+                <AiUserLoginButton />
+                {phoneLoginFields}
+              </LinghaoPassportV4LoginBoundary>
+            ) : phoneLoginFields
           )}
 
           {step === "phone-verify" && (

@@ -32,12 +32,14 @@ import {
 } from "@/components/SettingsModal";
 import { annotateClick } from "@/lib/annotateClient";
 import { loadClientTtsConfig } from "@/lib/clientTtsConfig";
+import { preferSharedLocalModels, resolveSharedTtsConfig } from "@/lib/local-models/client";
 import { collectBeatAudioForExport } from "@/lib/exportAudio";
 import {
   hasPersonalizationSlot,
   renderPersonalizedText,
 } from "@/lib/personalization";
 import { saveStory, loadStorySession } from "@/lib/clientStoryPersistence";
+import { refreshPendingCaseAssets } from "@/lib/case-studies/refreshPendingAssets";
 import { PRESETS } from "@/lib/presets";
 import {
   STORY_SHARE_STORAGE_KEY,
@@ -64,9 +66,19 @@ import {
   isPlatformGenerationUnavailable,
 } from "@/lib/engineClient";
 import {
-  DEFAULT_BRANCH_PREFETCH_BUDGET,
   shouldSchedulePrefetch,
 } from "@/lib/speculativeBranch";
+import {
+  buildSpeculativeSession,
+  reachableScenePrefetch,
+  reachableSceneLayer,
+  scenePrefetchPathKey,
+  SCENE_LAYER_BRANCH_LIMIT,
+  scenePrefetchContextKey,
+  type ScenePathStep,
+} from "@/lib/scenePrefetch";
+import { createSceneTransitionGuard, waitForSceneGeneration } from "@/lib/sceneTransition";
+import { createScenePrefetchQueue } from "@/lib/scenePrefetchQueue";
 import { applyStyleToSession } from "@/lib/styleHotSwap";
 import {
   buildUsageDisclosure,
@@ -507,17 +519,14 @@ type PrefetchEntry = {
   promise: Promise<SceneResponse>;
   abort: AbortController;
   request: SceneRequest;
+  promote: () => void;
 };
+
+const scenePrefetchQueue = createScenePrefetchQueue(2);
 
 type PrefetchBudget = {
   used: number;
   max: number;
-};
-
-type ScenePathStep = {
-  fromScene: Scene;
-  fromVisitedBeats: string[];
-  exit: { choiceId: string; label: string; nextSceneSeed: string };
 };
 
 function buildDialogueHistory(
@@ -573,45 +582,7 @@ function buildDialogueHistory(
 }
 
 function pathKey(steps: ScenePathStep[]): string {
-  return steps.map((s) => s.exit.choiceId).join("/");
-}
-
-function buildSpeculativeSession(
-  base: Session,
-  steps: ScenePathStep[],
-): Session {
-  // Drop base's current (last) entry and re-add each step's `fromScene` with
-  // its exit set. Final result has `history.length = base.length - 1 + steps.length`.
-  const newHistory = [...base.history.slice(0, -1)];
-  for (const step of steps) {
-    newHistory.push({
-      scene: step.fromScene,
-      visitedBeatIds: step.fromVisitedBeats,
-      exit: {
-        kind: "choice",
-        choiceId: step.exit.choiceId,
-        label: step.exit.label,
-        nextSceneSeed: step.exit.nextSceneSeed,
-      },
-    });
-  }
-  return { ...base, history: newHistory };
-}
-
-function findAllChangeSceneChoices(scene: Scene): BeatChoice[] {
-  const result: BeatChoice[] = [];
-  const seen = new Set<string>();
-  for (const b of scene.beats) {
-    if (b.next.type === "choice") {
-      for (const c of b.next.choices) {
-        if (c.effect.kind === "change-scene" && !seen.has(c.id)) {
-          seen.add(c.id);
-          result.push(c);
-        }
-      }
-    }
-  }
-  return result;
+  return scenePrefetchPathKey(steps);
 }
 
 function prefetchScenePath(
@@ -643,10 +614,19 @@ function prefetchScenePath(
     return;
   }
   const key = pathKey(steps);
-  if (pool.has(key)) return;
+  const specSession = buildSpeculativeSession(baseSession, steps);
+  const existing = pool.get(key);
+  if (existing) {
+    if (scenePrefetchContextKey(existing.request.session) === scenePrefetchContextKey(specSession)) return;
+    for (const [pendingKey, entry] of pool) {
+      if (pendingKey === key || pendingKey.startsWith(`${key}/`)) {
+        entry.abort.abort();
+        pool.delete(pendingKey);
+      }
+    }
+  }
   const branchOrdinal = budget.used++;
 
-  const specSession = buildSpeculativeSession(baseSession, steps);
   const abort = new AbortController();
   const prefetchT0 = Date.now();
   const sceneRequest: SceneRequest = {
@@ -659,8 +639,8 @@ function prefetchScenePath(
       includeAudio: false,
     },
   };
-  const promise = (async () => {
-    const data = await requestScene(sceneRequest);
+  const scheduled = scenePrefetchQueue.schedule(async () => {
+    const data = await waitForSceneGeneration(requestScene(sceneRequest), 300_000);
     if (abort.signal.aborted) throw new DOMException("aborted", "AbortError");
 
     // Record this resolved alternate for the gallery export. Key is
@@ -680,14 +660,15 @@ function prefetchScenePath(
     void getOrCreateBlobUrl(data.imageUrl);
 
     // Recursively schedule every direct child within the user depth and the
-    // shared branch budget. The server repeats both cap/budget checks.
-    if (depth + 1 < requestedDepth) {
-      const children = findAllChangeSceneChoices(data.scene);
-      for (const child of children) {
+    // shared branch budget. Shared server work also has a bounded queue.
+    if (depth + 1 < requestedDepth && pool.get(key)?.promise === promise) {
+      const continuation = reachableScenePrefetch(data.scene, data.scene.entryBeatId, []);
+      for (const child of continuation.choices) {
         if (child.effect.kind !== "change-scene") continue;
         const nextStep: ScenePathStep = {
           fromScene: data.scene,
-          fromVisitedBeats: [data.scene.entryBeatId],
+          fromVisitedBeats: continuation.visitedBeatIds,
+          storyStateAfter: data.storyState,
           exit: {
             choiceId: child.id,
             label: child.label,
@@ -718,9 +699,15 @@ function prefetchScenePath(
     }
 
     return data;
-  })();
+  }, abort.signal);
+  const promise: Promise<SceneResponse> = scheduled.promise;
 
   promise.catch((e) => {
+    // A surviving branch may have been re-rooted since it started. Remove
+    // only this failed request, never a newer request using the same key.
+    for (const [pendingKey, entry] of pool) {
+      if (entry.promise === promise) pool.delete(pendingKey);
+    }
     if ((e as { name?: string }).name === "AbortError") return;
     const { kind, http_status } = classifyError(e);
     track("play_error", {
@@ -734,19 +721,24 @@ function prefetchScenePath(
       elapsed_bucket: elapsedBucket(prefetchT0),
     });
   });
-  pool.set(key, { promise, abort, request: sceneRequest });
+  pool.set(key, { promise, abort, request: sceneRequest, promote: scheduled.promote });
 }
 
 function consumeChoice(
   pool: Map<string, PrefetchEntry>,
-  choiceId: string,
+  expectedSession: Session,
 ): PrefetchEntry | undefined {
-  const my = pool.get(choiceId);
+  const expectedContext = scenePrefetchContextKey(expectedSession);
+  const match = [...pool].find(([key, entry]) => !key.includes("/") && scenePrefetchContextKey(entry.request.session) === expectedContext);
+  const choiceKey = match?.[0];
+  const my = match?.[1];
   const survivors = new Map<string, PrefetchEntry>();
   for (const [key, entry] of pool) {
-    if (key === choiceId) continue;
-    if (key.startsWith(choiceId + "/")) {
-      survivors.set(key.slice(choiceId.length + 1), entry);
+    if (key === choiceKey) continue;
+    if (choiceKey && key.startsWith(choiceKey + "/")) {
+      survivors.set(key.slice(choiceKey.length + 1), entry);
+    } else {
+      entry.abort.abort();
     }
   }
   pool.clear();
@@ -772,30 +764,71 @@ function clearPool(pool: Map<string, PrefetchEntry>): void {
 //  Xiaomi rate-limits voicedesign hard.
 // ──────────────────────────────────────────────────────────────────────
 
+// A baked voice can only be reused when its provider can synthesize through
+// the active config. Shared speech is browser-only, so a shared config must
+// never try to clone a Xiaomi/StepFun/Bailian voice, and a personal config must
+// never synthesize a local_shared voice through its own provider.
+function voiceMatchesTtsConfig(cfg: TtsConfig, voice: CharacterVoice): boolean {
+  if (cfg.provider === "local_shared") return voice.provider === "local_shared";
+  return voice.provider !== "local_shared";
+}
+
+function sameTtsConfig(a: TtsConfig | null, b: TtsConfig | null): boolean {
+  return (
+    a?.provider === b?.provider &&
+    a?.baseUrl === b?.baseUrl &&
+    a?.apiKey === b?.apiKey &&
+    a?.speechModel === b?.speechModel
+  );
+}
+
+/**
+ * The export helper (lib/exportAudio) is outside this task's writable files.
+ * Strip baked voices that cannot be synthesized by the active TTS config so a
+ * local_shared voice can never reach the legacy /api/beat-audio route and a
+ * personal provider never tries to synth a shared voice.
+ */
+function sessionForTtsExport(
+  session: Session,
+  activeTts: TtsConfig | null,
+): Session {
+  return {
+    ...session,
+    characters: session.characters.map((character) => {
+      if (!character.voice) return character;
+      const compatible = activeTts
+        ? voiceMatchesTtsConfig(activeTts, character.voice)
+        : character.voice.provider !== "local_shared";
+      return compatible ? character : { ...character, voice: undefined };
+    }),
+  };
+}
+
 async function resolveByoVoice(
   cache: Map<string, Promise<CharacterVoice>>,
   cfg: TtsConfig,
   speaker: Character,
 ): Promise<CharacterVoice | null> {
-  const cached = cache.get(speaker.name);
+  const voiceCacheKey = JSON.stringify([speaker.name, speaker.voiceProfile, speaker.voiceDescription, cfg.provider, cfg.speechModel]);
+  const cached = cache.get(voiceCacheKey);
   if (cached) return cached;
   // Prebaked cards ship baked reference audio — reuse it directly (cross-key
   // synth with the user's key works), keeping the prebaked voice identical.
-  if (speaker.voice) {
+  if (cfg.provider !== "local_shared" && speaker.voice && voiceMatchesTtsConfig(cfg, speaker.voice)) {
     const ready = Promise.resolve(speaker.voice);
-    cache.set(speaker.name, ready);
+    cache.set(voiceCacheKey, ready);
     return ready;
   }
-  if (!speaker.voiceDescription) return null;
-  const p = provisionVoice(cfg, speaker.voiceDescription, speaker.name, {
+  if (!speaker.voiceDescription && !speaker.voiceProfile) return null;
+  const p = provisionVoice(cfg, speaker.voiceDescription ?? "", speaker.name, {
     voiceProfile: speaker.voiceProfile,
     stepfunVoiceId: speaker.stepfunVoiceId,
   });
-  cache.set(speaker.name, p);
+  cache.set(voiceCacheKey, p);
   try {
     return await p;
   } catch (e) {
-    cache.delete(speaker.name); // failed provision — let a later beat retry
+    cache.delete(voiceCacheKey); // failed provision — let a later beat retry
     throw e;
   }
 }
@@ -1279,6 +1312,8 @@ function PlayInner() {
     y: number;
   } | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const sceneTransitionGuardRef = useRef(createSceneTransitionGuard());
+  const sceneRetryRef = useRef<(() => void) | null>(null);
   // custom=1 reads a tab-local sessionStorage draft. Missing/corrupt drafts are
   // recoverable (the user can return home and re-edit); they must not be
   // silently redirected away from the play URL.
@@ -1538,9 +1573,20 @@ function PlayInner() {
   // start/scene/insert-beat request carries clientTts:true so the engine skips
   // server-side TTS. null = user hasn't opted in (server default / silent).
   const [byoTtsConfig, setByoTtsConfig] = useState<TtsConfig | null>(() =>
-    loadClientTtsConfig(),
+    (preferSharedLocalModels() ? null : loadClientTtsConfig()),
   );
   const byoTtsRef = useRef<TtsConfig | null>(byoTtsConfig);
+  // Invalidates async shared-TTS adoption when settings are saved or the
+  // component unmounts, while mountedRef guards late state writes.
+  const ttsRevisionRef = useRef(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      ttsRevisionRef.current += 1;
+    };
+  }, []);
   // Server TTS provider (probed once at mount via /api/tts-provider). Used by
   // fetchBeatAudio to decide which voice fields to send: when the server runs
   // StepFun, omit the ~220KB Xiaomi `voice` and send stepfunVoiceId /
@@ -1682,6 +1728,15 @@ function PlayInner() {
                 {canvasErrorCopy.safetyNote}
               </p>
               <div className="mt-2 flex flex-wrap items-center gap-2">
+                {sceneRetryRef.current && phase === "ready" && (
+                  <button
+                    type="button"
+                    onClick={() => sceneRetryRef.current?.()}
+                    className="min-h-8 rounded-lg border border-blue-300/50 px-3 text-[11px] font-semibold text-blue-100"
+                  >
+                    重试下一幕
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setError(null)}
@@ -1937,6 +1992,16 @@ function PlayInner() {
 
       const byo = byoTtsRef.current;
       const serverProvider = serverTtsProviderRef.current;
+      // Shared local_shared speech is browser-only. Never send a local_shared
+      // voice (or a request while the shared provider is being adopted) to the
+      // old /api/beat-audio route.
+      if (
+        !byo &&
+        (serverProvider === "local_shared" ||
+          speaker.voice?.provider === "local_shared")
+      ) {
+        return;
+      }
       // What we need to synthesize depends on the path:
       //   - BYO (xiaomi): baked voice OR voiceDescription to provision locally.
       //   - Server stepfun: stepfunVoiceId or voiceDescription — no Xiaomi
@@ -2115,6 +2180,43 @@ function PlayInner() {
     prefetchSceneAudio();
   }, [currentScene?.id, prefetchSceneAudio]);
 
+  // Adopt the shared same-origin speech fallback when the player has NO
+  // personal TTS config. Personal TTS always wins; this never overwrites a
+  // personal config and is invalidated by settings saves / unmount.
+  useEffect(() => {
+    if (!preferSharedLocalModels() && loadClientTtsConfig()) return;
+    let cancelled = false;
+    const revision = ttsRevisionRef.current;
+    void resolveSharedTtsConfig()
+      .then((shared) => {
+        if (cancelled || !shared || !mountedRef.current) return;
+        if (revision !== ttsRevisionRef.current) return;
+        // A personal config may have appeared while the probe was in flight.
+        if (!preferSharedLocalModels() && loadClientTtsConfig()) return;
+        const prev = byoTtsRef.current;
+        const changed = !sameTtsConfig(prev, shared);
+        byoTtsRef.current = shared;
+        setByoTtsConfig(shared);
+        if (changed) {
+          provisionedVoicesRef.current.clear();
+          cancelBeatAudioFetches();
+          setBeatAudioMap((existing) => {
+            for (const url of Object.values(existing)) {
+              if (url.startsWith("blob:")) URL.revokeObjectURL(url);
+            }
+            return {};
+          });
+          prefetchSceneAudio();
+        }
+      })
+      .catch(() => {
+        // Unavailable shared speech → keep the existing server/silent path.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [currentScene?.id, prefetchSceneAudio]);
+
   // ── Mute persistence (read is via the useState lazy initializer above) ─
   const toggleMuted = useCallback(() => {
     const nextMuted = !mutedRef.current;
@@ -2174,15 +2276,8 @@ function PlayInner() {
         if (next) sessionRef.current = next;
         return next;
       });
-      const cfg = settings.ttsConfigured ? loadClientTtsConfig() : null;
-      byoTtsRef.current = cfg;
-      setByoTtsConfig(cfg);
-      if (cfg || playerNameChanged) {
-        // Switching to BYO: any server-path audio in flight is now stale,
-        // and the silence nudge is no longer relevant. Abort + clear, then
-        // re-synth the current scene with the user's own key. A player-name
-        // change also invalidates any beat whose spoken line renders the name.
-        if (cfg) setSilenceStrikes(0);
+      const revision = ++ttsRevisionRef.current;
+      const resynthesize = () => {
         cancelBeatAudioFetches();
         setBeatAudioMap((prev) => {
           for (const url of Object.values(prev)) {
@@ -2191,7 +2286,51 @@ function PlayInner() {
           return {};
         });
         prefetchSceneAudio();
+      };
+
+      const previousTts = byoTtsRef.current;
+      const personalTts = !preferSharedLocalModels() && settings.ttsConfigured ? loadClientTtsConfig() : null;
+      if (personalTts) {
+        // Personal TTS always wins. Switching to it invalidates any
+        // server/shared-path audio in flight.
+        if (!sameTtsConfig(previousTts, personalTts)) {
+          provisionedVoicesRef.current.clear();
+        }
+        byoTtsRef.current = personalTts;
+        setByoTtsConfig(personalTts);
+        setSilenceStrikes(0);
+        resynthesize();
+        return;
       }
+
+      // No personal TTS. Drop the stale personal/shared config immediately,
+      // then asynchronously adopt the shared same-origin fallback. The
+      // revision check makes late resolutions from an older save a no-op.
+      byoTtsRef.current = null;
+      setByoTtsConfig(null);
+      void resolveSharedTtsConfig()
+        .then((shared) => {
+          if (!mountedRef.current || revision !== ttsRevisionRef.current) return;
+          if (!preferSharedLocalModels() && loadClientTtsConfig()) return;
+          if (shared) {
+            if (!sameTtsConfig(previousTts, shared)) {
+              provisionedVoicesRef.current.clear();
+            }
+            byoTtsRef.current = shared;
+            setByoTtsConfig(shared);
+            setSilenceStrikes(0);
+            resynthesize();
+          } else if (playerNameChanged) {
+            // No shared speech and no personal TTS: preserve the previous
+            // server-path behavior for a renamed player.
+            resynthesize();
+          }
+        })
+        .catch(() => {
+          if (revision === ttsRevisionRef.current && playerNameChanged) {
+            resynthesize();
+          }
+        });
     },
     [prefetchSceneAudio],
   );
@@ -2355,11 +2494,12 @@ function PlayInner() {
     let audioByBeatId: Record<string, string> = {};
     try {
       setExportProgress({ done: 0, total: 0, label: t("play.exportProgress.preparingVoice") });
+      const activeTts = byoTtsRef.current;
       audioByBeatId = await collectBeatAudioForExport({
-        session: s,
+        session: sessionForTtsExport(s, activeTts),
         beatAudioMap,
         currentSceneId: currentSceneRef.current?.id ?? null,
-        byoTts: byoTtsRef.current,
+        byoTts: activeTts,
         byoVoiceCache: provisionedVoicesRef.current,
         prebakedAudio: prebakedAudioRef.current,
         onProgress: (done, total) =>
@@ -2429,11 +2569,12 @@ function PlayInner() {
     let audioByBeatId: Record<string, string> = {};
     try {
       setExportProgress({ done: 0, total: 0, label: t("play.exportProgress.preparingVoice") });
+      const activeTts = byoTtsRef.current;
       audioByBeatId = await collectBeatAudioForExport({
-        session: s,
+        session: sessionForTtsExport(s, activeTts),
         beatAudioMap,
         currentSceneId: currentSceneRef.current?.id ?? null,
-        byoTts: byoTtsRef.current,
+        byoTts: activeTts,
         byoVoiceCache: provisionedVoicesRef.current,
         prebakedAudio: prebakedAudioRef.current,
         onProgress: (done, total) =>
@@ -2794,6 +2935,7 @@ function PlayInner() {
             caseStudyId
               ? `/case-studies/${encodeURIComponent(authoredId)}/story.json`
               : `/api/video-stories/${encodeURIComponent(authoredId)}`,
+            { cache: "no-store" },
           );
           if (!response.ok) {
             throw new Error(
@@ -2813,7 +2955,9 @@ function PlayInner() {
           const resumedSaved =
             saved?.authoredStory?.caseStudyId === authoredId &&
             saved.authoredStory.version === publishedVersion;
-          const caseSession = resumedSaved ? saved : bundle.session;
+          const caseSession = resumedSaved
+            ? (caseStudyId ? refreshPendingCaseAssets(saved, bundle.session) : saved)
+            : bundle.session;
           const runtime = caseSession.authoredStory;
           if (!runtime) throw new Error("本地案例缺少 authored graph");
           const currentNode = findAuthoredNode(runtime, runtime.currentNodeId);
@@ -3114,45 +3258,38 @@ function PlayInner() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pendingReplayAction, phase, session, currentScene]);
 
-  // ── Prefetch on scene entry: L1 + recursive L2/L3 for must-pass ──────
+  const recordedReplayPrefetchLocked = isRecordedReplayLockedAt(currentBeat);
+
+  // ── Prefetch on scene entry and when its available exits change ──────
   useEffect(() => {
     const s = session;
     const scene = currentScene;
-    if (!s || !scene) return;
-    if (isRecordedReplayLockedAt(currentBeat)) return;
+    if (branchPrefetchDepth === 0 || recordedReplayPrefetchLocked) {
+      clearPool(poolRef.current);
+      return;
+    }
     if (
-      s.authoredStory?.authorLocked &&
+      s?.authoredStory?.authorLocked &&
       !isAuthoredAiContinuationAllowed(s.authoredStory)
     ) {
       clearPool(poolRef.current);
       return;
     }
-    if (branchPrefetchDepth === 0) {
-      clearPool(poolRef.current);
-      return;
-    }
+    if (!s || !scene || !currentBeatId || phase !== "ready") return;
 
-    const exits = findAllChangeSceneChoices(scene).filter(
-      (choice) =>
-        choice.effect.kind !== "change-scene" ||
-        !choice.effect.authoredTargetNodeId,
-    );
+    const paths = reachableSceneLayer(scene, currentBeatId, visitedBeatsRef.current, SCENE_LAYER_BRANCH_LIMIT);
+    const eligible = new Set(paths.map((step) => pathKey([step])));
+    for (const [key, entry] of poolRef.current) {
+      if (!eligible.has(key.split("/")[0]!)) {
+        entry.abort.abort();
+        poolRef.current.delete(key);
+      }
+    }
     const budget: PrefetchBudget = {
       used: 0,
-      max: DEFAULT_BRANCH_PREFETCH_BUDGET,
+      max: SCENE_LAYER_BRANCH_LIMIT,
     };
-    for (const choice of exits) {
-      if (choice.effect.kind !== "change-scene") continue;
-      const step: ScenePathStep = {
-        fromScene: scene,
-        // Snapshot of visited beats at prefetch start. Slight drift is OK.
-        fromVisitedBeats: [...visitedBeatsRef.current],
-        exit: {
-          choiceId: choice.id,
-          label: choice.label,
-          nextSceneSeed: choice.effect.nextSceneSeed,
-        },
-      };
+    for (const step of paths) {
       prefetchScenePath(
         poolRef.current,
         resolvedPrefetchesRef.current,
@@ -3166,14 +3303,15 @@ function PlayInner() {
     }
   }, [
     branchPrefetchDepth,
-    currentScene?.id,
-    session?.id,
-    session?.visualStyleRevision,
-    session?.narrativeStyleRevision,
+    phase,
+    recordedReplayPrefetchLocked,
+    currentBeatId,
+    currentScene,
+    session,
   ]);
 
-  // Abort all in-flight speculative prefetches when the page unmounts, so we
-  // stop paying for background scene/image generation. Empty deps → fires only
+  // Stop adopting speculative results when the page unmounts. Server-accepted
+  // work may still finish and enter the durable cache. Empty deps → fires only
   // on unmount; it must NOT run on scene transitions, which rely on
   // consumeChoice keeping the re-rooted survivor prefetches alive.
   // Also revoke any surviving blob: URLs so their bytes can be GC'd — the
@@ -3182,7 +3320,9 @@ function PlayInner() {
   useEffect(() => {
     const pool = poolRef.current;
     const beatAborts = beatAudioAbortRef.current;
+    const transitionGuard = sceneTransitionGuardRef.current;
     return () => {
+      transitionGuard.cancel();
       clearPool(pool);
       for (const c of beatAborts.values()) c.abort();
       beatAborts.clear();
@@ -3198,6 +3338,8 @@ function PlayInner() {
     if (phase !== "ready") return;
     const beat = currentBeatRef.current;
     if (!beat || beat.next.type !== "continue") return;
+    sceneRetryRef.current = null;
+    setError(null);
     setCurrentBeatId(beat.next.nextBeatId);
   }
 
@@ -3318,11 +3460,17 @@ function PlayInner() {
     retry?: () => void,
     action?: PendingResumeAction,
   ) {
+    const guard = sceneTransitionGuardRef.current;
+    const transitionId = guard.begin();
+    if (transitionId === null) return;
     const sceneT0 = Date.now();
+    setError(null);
+    sceneRetryRef.current = null;
     setPhase("transitioning");
     setPendingClick(null);
     try {
-      const result = await ("promise" in source ? source.promise : source);
+      const result = await waitForSceneGeneration("promise" in source ? source.promise : source);
+      if (!guard.owns(transitionId)) return;
 
       const base = sessionRef.current;
       if (!base) throw new Error("Session lost mid-transition");
@@ -3335,6 +3483,7 @@ function PlayInner() {
       // path: the <img> then gets a fully-local blob (no progressive paint);
       // direct path (default): the preloaded original URL.
       const blobUrl = await getOrCreateBlobUrl(result.imageUrl);
+      if (!guard.owns(transitionId)) return;
       // Revoke the previous scene's blob (no longer rendered) to release JS
       // heap. New scene's original URL takes its place as "current".
       const priorOriginal = lastImageOriginalUrlRef.current;
@@ -3376,18 +3525,23 @@ function PlayInner() {
       setImageUrl(blobUrl);
       setLastExitLabel(exitLabel);
       await ready;
+      if (!guard.owns(transitionId)) return;
       setPhase("ready");
       track("scene_reached", { scene_index: newSession.history.length });
     } catch (e) {
+      if (!guard.owns(transitionId)) return;
       if ((e as { name?: string }).name === "AbortError") {
         setPhase("ready");
         return;
       }
       if (!handleAuthError(e, retry, action)) {
         trackPlayError("scene", e, sceneT0);
+        sceneRetryRef.current = retry ?? null;
         setError(String(e));
       }
       setPhase("ready");
+    } finally {
+      if (guard.finish(transitionId)) setPhase("ready");
     }
   }
 
@@ -3534,7 +3688,7 @@ function PlayInner() {
   }
 
   function onSelectChoice(choice: BeatChoice) {
-    if (phase !== "ready" || !session || !currentScene) return;
+    if (phase !== "ready" || sceneTransitionGuardRef.current.busy() || !session || !currentScene) return;
     if (isDisabledByRecordedReplay(choice)) return;
     if (
       session.authoredStory &&
@@ -3574,11 +3728,13 @@ function PlayInner() {
         detachRecordedReplay();
       }
       // Pure local jump. No network. No pool changes.
+      sceneRetryRef.current = null;
+      setError(null);
       setCurrentBeatId(choice.effect.targetBeatId);
       return;
     }
 
-    const visited = [...visitedBeatsRef.current];
+    const visited = [...new Set(visitedBeatsRef.current)];
     const exit: SceneExit = {
       kind: "choice",
       choiceId: choice.id,
@@ -3622,8 +3778,19 @@ function PlayInner() {
     sessionRef.current = timelineSession;
     setSession(timelineSession);
 
-    const cached = consumeChoice(poolRef.current, choice.id);
-    if (cached) {
+    const step: ScenePathStep = {
+      fromScene: currentScene,
+      fromVisitedBeats: visited,
+      exit: {
+        choiceId: choice.id,
+        label: choice.label,
+        nextSceneSeed: choice.effect.nextSceneSeed,
+      },
+    };
+    const specSession = buildSpeculativeSession(timelineSession, [step]);
+    const cached = consumeChoice(poolRef.current, specSession);
+    if (cached && scenePrefetchContextKey(cached.request.session) === scenePrefetchContextKey(specSession)) {
+      cached.promote();
       void promoteSpeculativeBranch(cached.request);
       void performSceneTransition(
         cached,
@@ -3637,16 +3804,7 @@ function PlayInner() {
     }
 
     // Cold path — start a fresh fetch
-    const step: ScenePathStep = {
-      fromScene: currentScene,
-      fromVisitedBeats: visited,
-      exit: {
-        choiceId: choice.id,
-        label: choice.label,
-        nextSceneSeed: choice.effect.nextSceneSeed,
-      },
-    };
-    const specSession = buildSpeculativeSession(timelineSession, [step]);
+    cached?.abort.abort();
     clearPool(poolRef.current);
 
     const sceneRequest: SceneRequest = {
@@ -3678,7 +3836,7 @@ function PlayInner() {
   }
 
   async function onFreeformInput(text: string) {
-    if (phase !== "ready" || !session || !currentScene) return;
+    if (phase !== "ready" || sceneTransitionGuardRef.current.busy() || !session || !currentScene) return;
     if (isAuthorLockedScene(session)) {
       // Nonfatal authored-lock guard: no provider request, keep the scene.
       showPlayNotice("作者锁定章节只能使用原稿选项继续");

@@ -1,4 +1,5 @@
 import OpenAI, { toFile, type Uploadable } from "openai";
+import { runtimeTransport } from "./runtimeTransport";
 import type { Orientation, ProviderConfig, ProviderProtocol } from "@infiplot/types";
 import {
   beginPlatformImageAttempt,
@@ -6,6 +7,10 @@ import {
 } from "../billing/platformCostEnvelope";
 import { fetchWithRetry } from "./fetchWithRetry";
 import { normalizeBaseUrl } from "./normalizeUrl";
+import {
+  isLocalSharedProviderConfig,
+  localSharedEndpoint,
+} from "../local-models/client";
 
 // Runware uses its own task-array protocol (not OpenAI-compatible).
 // POST <baseUrl> with [{ taskType: "imageInference", ... }]; errors come
@@ -184,6 +189,15 @@ export async function generateImage(
   prompt: string,
   options?: GenerateImageOptions,
 ): Promise<GenerateImageResult> {
+  const injected = runtimeTransport(config)?.image;
+  if (injected) return injected(prompt, options);
+  // Shared same-origin proxy — intercept BEFORE protocol inference so the
+  // generic `/images/generations` URL is never appended to the fixed endpoint.
+  // A failed marked-shared request surfaces (no user-proxy/external fallback).
+  if (isLocalSharedProviderConfig(config, "image")) {
+    return generateImageLocalShared(prompt, options);
+  }
+
   const protocol = resolveImageProtocol(config);
   const providerOptions = withPlatformImageBudget(
     config,
@@ -202,6 +216,62 @@ export async function generateImage(
     default:
       return generateImageOpenAiCompatible(config, prompt, providerOptions);
   }
+}
+
+type SharedImageResponse = {
+  imageUrl?: unknown;
+  imageUuid?: unknown;
+  error?: unknown;
+};
+
+/**
+ * Fixed same-origin image proxy. Sends ONLY {prompt, orientation,
+ * referenceImages?} — no provider path, no Authorization header, no key.
+ */
+async function generateImageLocalShared(
+  prompt: string,
+  options?: GenerateImageOptions,
+): Promise<GenerateImageResult> {
+  const endpoint = localSharedEndpoint("image");
+  if (!endpoint) {
+    throw new Error("Shared local image endpoint is unavailable.");
+  }
+  options?.onProviderStarted?.();
+
+  const referenceImages = (options?.referenceImages ?? [])
+    .filter((ref): ref is string => typeof ref === "string" && ref.length > 0)
+    .slice(0, MAX_REFERENCE_IMAGES);
+  const body: {
+    prompt: string;
+    orientation: Orientation;
+    referenceImages?: string[];
+  } = {
+    prompt,
+    orientation: options?.orientation === "portrait" ? "portrait" : "landscape",
+  };
+  if (referenceImages.length > 0) body.referenceImages = referenceImages;
+
+  const res = await fetch(endpoint, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    credentials: "same-origin",
+    mode: "same-origin",
+    body: JSON.stringify(body),
+    signal: options?.signal,
+  });
+  if (!res.ok) {
+    throw new Error(`Shared image HTTP ${res.status}`);
+  }
+  const data = (await res.json().catch(() => null)) as SharedImageResponse | null;
+  const imageUrl = typeof data?.imageUrl === "string" ? data.imageUrl : "";
+  if (!imageUrl) {
+    throw new Error("Shared image returned no imageUrl.");
+  }
+  const imageUuid =
+    typeof data?.imageUuid === "string" && data.imageUuid
+      ? data.imageUuid
+      : crypto.randomUUID();
+  return { imageUrl, imageUuid };
 }
 
 // Native OpenAI (gpt-image) via the official OpenAI SDK. Unlike the compatible

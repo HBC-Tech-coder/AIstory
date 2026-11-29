@@ -375,7 +375,7 @@ check("gallery stage is bounded with a real aspect ratio and fallback note", () 
 
 check("play page wires safe returnTo + terminal notice + preserved canvas error", () => {
   const source = read(join("app", "[locale]", "play", "page.tsx"));
-  assert.match(source, /params\.get\("returnTo"\)/);
+  assert.match(source, /params\??\.get\("returnTo"\)/);
   assert.match(source, /resolveSafeReturn\(/);
   assert.match(source, /endOfDemo=\{endOfDemoNotice\}/);
   assert.match(source, /data-play-canvas-error/);

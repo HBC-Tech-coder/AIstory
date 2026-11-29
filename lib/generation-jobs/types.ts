@@ -37,9 +37,11 @@ export type GenerationJob = {
   cancelRequested?: boolean;
   errorCode?: string;
   errorMessage?: string;
-  notes?: Array<"cancel_requested_but_completed" | "artifact_unavailable">;
+  notes?: Array<"cancel_requested_but_completed" | "artifact_unavailable" | "delivery_unavailable">;
   releaseClassification?: "non_publishable";
   artifact?: GenerationArtifact;
+  /** Immutable model original; SCAIL2 delivery is a separately cached artifact. */
+  rawArtifact?: GenerationArtifact;
   provenance: {
     purpose: "foreground";
     source: "aistory-studio";
@@ -69,6 +71,25 @@ export type ComfyUIGenerationJobInput = {
   force?: boolean;
   regenerationNonce?: string;
   idempotencyKey: string;
+  /** Project-scoped SCAIL2 source identities and staged Comfy references. */
+  scail2?: {
+    projectId: number;
+    motionAssetId: string;
+    imageAssetId: string;
+    motionVideo: string;
+    characterImage: string;
+    frames: number;
+    mirrorMotion: boolean;
+    outputPrefix: string;
+  };
+  scail2Restore?: {
+    projectId: number;
+    sourceJobId: string;
+    motionAssetId: string;
+    video: string;
+    contentFrames: number;
+    outputPrefix: string;
+  };
 };
 
 export type LocalMiniDramaImageJobInput = {

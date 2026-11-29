@@ -13,8 +13,19 @@ import type {
   LocalMiniDramaListResult,
   LocalMiniDramaStatus,
 } from "@/lib/localminidrama/types";
+import {
+  finalizeStudioCreateAttempt,
+  prepareStudioCreateAttempt,
+} from "@/lib/localminidrama/studioCreateAttempt";
+import { parseExplicitStoryboardMarkers } from "@/lib/localminidrama/storyboardDrafts";
+import { inferCharacters } from "@/lib/localminidrama/scriptCharacters";
 
-type ApiEnvelope<T> = { ok: boolean; data?: T; error?: string };
+type ApiEnvelope<T> = {
+  ok: boolean;
+  data?: T;
+  error?: string;
+  code?: string;
+};
 
 type StudioSettings = {
   targetEpisodes: number;
@@ -73,20 +84,6 @@ const RELEASE_MODES = [
   "手机竖屏优先",
 ];
 const DEFAULT_RELEASE_MODE = "自动分端：PC横屏 / 手机竖屏";
-const COMMON_WORDS = new Set([
-  "故事",
-  "梗概",
-  "角色",
-  "人物",
-  "主角",
-  "配角",
-  "旁白",
-  "镜头",
-  "画面",
-  "地点",
-  "时间",
-]);
-
 function clampInt(value: number, min: number, max: number) {
   if (!Number.isFinite(value)) return min;
   return Math.max(min, Math.min(max, Math.round(value)));
@@ -178,58 +175,6 @@ function inferSummary(text: string) {
   return (paragraphs.find((part) => part.length > 40) || paragraphs[0] || cleaned).slice(0, 1200);
 }
 
-function inferCharacters(text: string): LocalMiniDramaCharacter[] {
-  const candidates: LocalMiniDramaCharacter[] = [];
-  const characterBlock = text.match(/(?:人物卡|角色表|角色设定)[：:]?\s*([\s\S]*?)(?=\n\s*(?:第\s*[0-9一二三四五六七八九十百千万]+\s*[集章幕]|EP|Episode)|$)/i)?.[1] || "";
-  const lines = characterBlock.split("\n").map((line) => line.trim()).filter(Boolean);
-
-  for (const line of lines) {
-    const match = line.match(/^([^：:，,、\s]{2,12})[：:，,、\s]+(.+)$/);
-    if (!match?.[1]) continue;
-    const name = match[1].replace(/^(角色|人物|姓名)/, "").trim();
-    if (!name || COMMON_WORDS.has(name)) continue;
-    const desc = match[2]?.trim() || "";
-    candidates.push({
-      name,
-      role: candidates.length === 0 ? "主角" : "重要角色",
-      description: desc.slice(0, 240),
-      personality: desc.slice(0, 120),
-      appearance: "",
-      sort_order: candidates.length,
-    });
-  }
-
-  const dialogueNames = Array.from(text.matchAll(/(?:^|\n)\s*([\u4e00-\u9fa5]{2,4})[：:]/g))
-    .map((match) => match[1] || "")
-    .filter((name) => !COMMON_WORDS.has(name));
-
-  for (const name of unique(dialogueNames)) {
-    if (candidates.some((item) => item.name === name)) continue;
-    candidates.push({
-      name,
-      role: candidates.length === 0 ? "主角" : "角色",
-      description: "从剧本文本中识别出的角色，等待创作者补充人物卡。",
-      personality: "",
-      appearance: "",
-      sort_order: candidates.length,
-    });
-  }
-
-  if (candidates.length === 0) {
-    return [
-      {
-        name: "主角",
-        role: "主角",
-        description: "从导入剧本中继续细化的人物。",
-        personality: "由创作者补充",
-        appearance: "",
-        sort_order: 0,
-      },
-    ];
-  }
-  return candidates.slice(0, 12);
-}
-
 function parseEpisodeChunks(text: string): LocalMiniDramaEpisode[] {
   const marker = /(?:^|\n)\s*((?:第\s*[\d一二三四五六七八九十百千万]+\s*[集章幕])|(?:EP(?:ISODE)?\s*\d+))\s*[：:、.\-\s]*(.*)/gi;
   const matches = Array.from(text.matchAll(marker));
@@ -291,7 +236,14 @@ function buildEpisodes(text: string, settings: StudioSettings): LocalMiniDramaEp
     });
   }
 
-  return episodes.map((episode, index) => ({ ...episode, episode_number: index + 1 }));
+  const explicitStoryboards = parseExplicitStoryboardMarkers(text);
+  return episodes.map((episode, index) => ({
+    ...episode,
+    episode_number: index + 1,
+    ...(index === 0 && explicitStoryboards.length > 0
+      ? { storyboards: explicitStoryboards }
+      : {}),
+  }));
 }
 
 function buildBranches(settings: StudioSettings): DreamFrameBranchDraft[] {
@@ -431,6 +383,21 @@ function buildStoredStudioDraft(
   };
 }
 
+function hasCreatableContent(draft: DreamFrameMiniDramaDraft) {
+  return [draft.title, draft.summary, draft.sourceText].some(
+    (value) => typeof value === "string" && value.trim() !== "",
+  );
+}
+
+function isCreatedProjectId(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isSafeInteger(value) &&
+    value > 0 &&
+    value <= 2_147_483_647
+  );
+}
+
 function buildTemplateScript(templateId: string) {
   const template = getFeaturedTemplate(templateId);
   if (!template) return null;
@@ -462,7 +429,10 @@ export function LocalMiniDramaStudio({
   onOpenWorkspace,
 }: {
   initialTemplateId?: string;
-  onOpenWorkspace?: (projectId: number, destination: "production" | "canvas") => void;
+  onOpenWorkspace?: (
+    projectId: number,
+    destination: "production" | "canvas" | "park-comfy",
+  ) => void;
 } = {}) {
   const fileRef = useRef<HTMLInputElement>(null);
   const thumbnailRef = useRef<HTMLInputElement>(null);
@@ -745,21 +715,46 @@ export function LocalMiniDramaStudio({
           adaptiveCrossFormat: settings.adaptiveCrossFormat,
         },
       };
+      if (!hasCreatableContent(normalizedDraft)) {
+        setMessage("请先导入或填写剧本内容");
+        return;
+      }
       localEntry = buildStoredStudioDraft(normalizedDraft, settings, scriptText);
+      // The exact serialized body is fingerprinted and persisted before the
+      // POST: an exact retry (including after reload) reuses this request id.
+      const body = JSON.stringify(normalizedDraft);
+      const attempt = await prepareStudioCreateAttempt(body);
       const res = await fetch("/api/localminidrama/dramas", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(normalizedDraft),
+        headers: {
+          "Content-Type": "application/json",
+          // Server-validated replay identity. The donor create itself is not
+          // idempotent; this only lets an exact response-loss replay return the
+          // project that was already bound before the response was lost.
+          "x-aistory-lmd-request-id": attempt.requestId,
+        },
+        body,
       });
       const json = (await res.json()) as ApiEnvelope<LocalMiniDramaCreateResult>;
-      if (!json.ok || !json.data) throw new Error(json.error || "创建失败");
+      if (!json.ok || !json.data) {
+        throw new Error(
+          json.code === "owner_binding_conflict"
+            ? `${json.error || "创建请求冲突。"}；不会自动生成新的请求 ID。`
+            : json.error || "创建失败",
+        );
+      }
+      const projectId = json.data.drama?.id;
+      if (!isCreatedProjectId(projectId)) {
+        throw new Error("LocalMiniDrama 返回了无效的项目 ID，请重试。");
+      }
       const savedEntry = buildStoredStudioDraft(
         { ...normalizedDraft, title: json.data.drama.title || normalizedDraft.title },
         settings,
         scriptText,
-        json.data.drama.id,
+        projectId,
       );
       setLocalDrafts(upsertStoredStudioDraft(savedEntry));
+      finalizeStudioCreateAttempt(attempt.requestId);
       setDraft(savedEntry.draft);
       setCreated(json.data);
       setMessage(`已创建 LocalMiniDrama 草稿：${json.data.drama.title}。本地过往数据也已保存，可随时重新打开。`);
@@ -769,7 +764,7 @@ export function LocalMiniDramaStudio({
         setLocalDrafts(upsertStoredStudioDraft(localEntry));
         setCreated(null);
         const reason = error instanceof Error ? error.message : "创建失败";
-        setMessage(`LocalMiniDrama 后端暂不可用，已先保存为本地草稿：${localEntry.title}。原因：${reason}`);
+        setMessage(`LocalMiniDrama 项目未创建，已先保存为本地草稿：${localEntry.title}。需要已验证登录身份的创建者绑定；原因：${reason}`);
       } else {
         setMessage(error instanceof Error ? error.message : "创建失败");
       }
@@ -984,7 +979,7 @@ export function LocalMiniDramaStudio({
               </div>
               {message && <div className={`border px-4 py-3 text-sm ${theme === "night" ? "border-[#40524c] bg-[#0f1514] text-[#d8ceb9]" : "border-clay-900/15 bg-cream-100 text-clay-700"}`}>{message}</div>}
               {created && (
-                <div className={`grid gap-3 border p-4 md:grid-cols-2 ${theme === "night" ? "border-[#40524c] bg-[#0f1514]" : "border-clay-900/15 bg-white/60"}`}>
+                <div className={`grid gap-3 border p-4 md:grid-cols-3 ${theme === "night" ? "border-[#40524c] bg-[#0f1514]" : "border-clay-900/15 bg-white/60"}`}>
                   {onOpenWorkspace ? (
                     <button type="button" onClick={() => onOpenWorkspace(created.drama.id, "production")} className="inline-flex items-center justify-center gap-2 bg-ember-500 px-4 py-3 font-semibold text-cream-50">
                       <i className="fa-solid fa-list-check" />
@@ -1005,6 +1000,17 @@ export function LocalMiniDramaStudio({
                     <a href={created.filmUrl} target="_blank" rel="noreferrer" className="inline-flex items-center justify-center gap-2 border border-current/20 px-4 py-3 hover:bg-current/5">
                       <i className="fa-solid fa-film" />
                       短剧生成
+                    </a>
+                  )}
+                  {onOpenWorkspace ? (
+                    <button type="button" onClick={() => onOpenWorkspace(created.drama.id, "park-comfy")} className="inline-flex items-center justify-center gap-2 border border-ember-500/40 bg-ember-500/10 px-4 py-3 font-semibold text-ember-500 hover:bg-ember-500/20">
+                      <i className="fa-solid fa-clapperboard" />
+                      本地 ComfyUI 渲染
+                    </button>
+                  ) : (
+                    <a href={`${status?.frontendUrl || "http://127.0.0.1:4107"}/film/${created.drama.id}`} target="_blank" rel="noreferrer" className="inline-flex items-center justify-center gap-2 border border-current/20 px-4 py-3 hover:bg-current/5">
+                      <i className="fa-solid fa-clapperboard" />
+                      本地渲染
                     </a>
                   )}
                 </div>
@@ -1076,25 +1082,39 @@ export function LocalMiniDramaStudio({
               </div>
               <div className="space-y-2">
                 {dramas.map((drama) => (
-                  <a
+                  <div
                     key={drama.id}
-                    href={`${status?.frontendUrl || "http://127.0.0.1:4107"}/drama/${drama.id}`}
-                    target="_blank"
-                    rel="noreferrer"
-                    className={`flex items-center justify-between gap-3 border px-3 py-2 text-sm hover:bg-current/5 ${theme === "night" ? "border-[#35463f]" : "border-clay-900/15"}`}
+                    className={`flex items-center gap-2 border px-3 py-2 text-sm ${theme === "night" ? "border-[#35463f]" : "border-clay-900/15"}`}
                   >
-                    <span className="flex min-w-0 items-center gap-3">
-                      {drama.thumbnail ? (
-                        <img src={drama.thumbnail} alt="" className="h-12 w-10 shrink-0 object-cover" />
-                      ) : (
-                        <span className="flex h-12 w-10 shrink-0 items-center justify-center bg-ember-500/20 text-ember-500">
-                          <i className="fa-solid fa-clapperboard" />
-                        </span>
-                      )}
-                      <span className="truncate pr-3">{drama.title}</span>
-                    </span>
-                    <span className={muted}>{formatDate(drama.updated_at)}</span>
-                  </a>
+                    <a
+                      href={`${status?.frontendUrl || "http://127.0.0.1:4107"}/drama/${drama.id}`}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="flex min-w-0 flex-1 items-center justify-between gap-3 hover:bg-current/5"
+                    >
+                      <span className="flex min-w-0 items-center gap-3">
+                        {drama.thumbnail ? (
+                          <img src={drama.thumbnail} alt="" className="h-12 w-10 shrink-0 object-cover" />
+                        ) : (
+                          <span className="flex h-12 w-10 shrink-0 items-center justify-center bg-ember-500/20 text-ember-500">
+                            <i className="fa-solid fa-clapperboard" />
+                          </span>
+                        )}
+                        <span className="truncate pr-3">{drama.title}</span>
+                      </span>
+                      <span className={muted}>{formatDate(drama.updated_at)}</span>
+                    </a>
+                    {onOpenWorkspace ? (
+                      <button
+                        type="button"
+                        onClick={() => onOpenWorkspace(drama.id, "park-comfy")}
+                        title={`使用本地 ComfyUI 渲染项目 #${drama.id}`}
+                        className="shrink-0 border border-ember-500/40 bg-ember-500/10 px-2 py-1 text-xs font-semibold text-ember-500 hover:bg-ember-500/20"
+                      >
+                        本地 ComfyUI 渲染
+                      </button>
+                    ) : null}
+                  </div>
                 ))}
                 {dramas.length === 0 && <div className={`border px-3 py-4 text-sm ${theme === "night" ? "border-[#35463f]" : "border-clay-900/15"} ${muted}`}>暂无可显示项目</div>}
               </div>

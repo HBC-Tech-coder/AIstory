@@ -9,7 +9,14 @@ import type {
   CreatorStudioOpenModuleIntent,
 } from "@/lib/creator-studio/bridge";
 
-type ProjectContextState = "idle" | "loading" | "ready" | "empty" | "error";
+export type ProjectContextState =
+  | "idle"
+  | "loading"
+  | "ready"
+  | "empty"
+  | "error"
+  | "login"
+  | "not_owned";
 
 type CreatorProjectContextPanelProps = {
   projects: LocalMiniDramaDrama[];
@@ -53,6 +60,14 @@ export function CreatorProjectContextPanel({
   onOpenModule,
   onRefresh,
 }: CreatorProjectContextPanelProps) {
+  const emptyProjectLabel =
+    state === "loading" || state === "idle"
+      ? "正在读取项目"
+      : state === "login"
+        ? "请先登录"
+        : state === "error"
+          ? "项目暂不可用"
+          : "暂无项目";
   const openTasks = (taskId?: string) => {
     if (!selectedProjectId) return;
     onOpenModule(
@@ -84,7 +99,7 @@ export function CreatorProjectContextPanel({
             className="ui-input h-9 min-w-0 flex-1 border px-3 text-sm font-medium sm:w-60"
             aria-label="当前短剧项目"
           >
-            {projects.length === 0 && <option value="">暂无项目</option>}
+            {projects.length === 0 && <option value="">{emptyProjectLabel}</option>}
             {projects.map((project) => (
               <option key={project.id} value={project.id}>
                 #{project.id} {project.title}
@@ -118,6 +133,17 @@ export function CreatorProjectContextPanel({
       {state === "error" && (
         <p className="mt-3 border border-red-800/20 bg-red-50 px-3 py-2 text-sm text-red-800">
           项目摘要暂不可用，专业画布仍可保留当前页面，稍后可重试。
+        </p>
+      )}
+      {state === "login" && (
+        <p className="mt-3 border border-amber-800/20 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+          请先登录 AIstory。未登录时无法读取该本地项目，也不会创建、导入或开始任何制作。
+        </p>
+      )}
+      {state === "not_owned" && (
+        <p className="mt-3 border border-amber-800/20 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+          当前账号不是该本地项目的创建者，或该项目尚未绑定创建者；AIstory
+          不会自动认领或授予访问。
         </p>
       )}
       {state === "loading" && !context && (

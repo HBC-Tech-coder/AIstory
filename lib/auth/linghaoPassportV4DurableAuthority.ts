@@ -36,7 +36,8 @@ export type LinghaoPassportV4ReserveStartInput = Readonly<{
 
 export type LinghaoPassportV4ReserveStartResult =
   | Readonly<{ status: "reserved"; expiresAtMs: number }>
-  | Readonly<{ status: "rate_limited" }>;
+  | Readonly<{ status: "rate_limited" }>
+  | Readonly<{ status: "family_unavailable" }>;
 
 export type LinghaoPassportV4ConsumeCallbackResult =
   | Readonly<{

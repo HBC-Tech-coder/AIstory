@@ -20,6 +20,11 @@ import {
   type AiUserPublicAccount,
 } from "@/lib/auth/aiUserAccountPublic";
 import type { LinghaoPassportV4PublicAccount } from "@/lib/auth/linghaoPassportV4ProductionPublic";
+import {
+  readLinghaoPassportV4PublicEntryProfile,
+  useLinghaoPassportV4PopupLogin,
+  type LinghaoPassportV4PublicProfile,
+} from "@/components/LinghaoPassportV4LoginButton";
 
 type LocalAccount = {
   authType: "phone" | "supabase";
@@ -36,28 +41,58 @@ export function UserChip() {
   const [menuOpen, setMenuOpen] = useState(false);
   const [loginOpen, setLoginOpen] = useState(false);
   const [logoutFailed, setLogoutFailed] = useState(false);
+  const [accountChecked, setAccountChecked] = useState(false);
+  const [accountUnavailable, setAccountUnavailable] = useState(false);
+  // undefined = capability still loading, null = Passport unavailable.
+  const [passportProfile, setPassportProfile] = useState<
+    LinghaoPassportV4PublicProfile | null | undefined
+  >(undefined);
   const aiuserActive = useRef(false);
   const passportActive = useRef(false);
   const suppressLegacy = useRef(false);
   const requestEpoch = useRef(0);
   const logoutPending = useRef(false);
+  const passportLogin = useLinghaoPassportV4PopupLogin({
+    profile: passportProfile ?? null,
+    onAuthenticated: () => setMenuOpen(false),
+  });
+
+  useEffect(() => {
+    let cancelled = false;
+    void readLinghaoPassportV4PublicEntryProfile().then((profile) => {
+      if (!cancelled) setPassportProfile(profile);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
     const refreshLocalAccount = async () => {
       if (logoutPending.current) return;
       const epoch = ++requestEpoch.current;
+      const controller = new AbortController();
+      const timeout = window.setTimeout(() => controller.abort(), 30_000);
       try {
-        const response = await fetch("/api/account/me", { cache: "no-store" });
+        const response = await fetch("/api/account/me", { cache: "no-store", signal: controller.signal });
         const result = await response.json() as {
           authenticated?: boolean;
           account?: LocalAccount | null;
           claim?: AnonymousClaimResult;
           code?: string;
         };
+        if (
+          (response.status === 401 && (result.authenticated !== false || result.account !== null))
+          || (response.status !== 401 && !response.ok)
+          || typeof result.authenticated !== "boolean"
+          || (result.authenticated && !result.account)
+        ) throw new Error("account read unavailable");
         if (!cancelled && epoch === requestEpoch.current) {
+          setAccountUnavailable(false);
           const account = result.authenticated ? result.account || null : null;
           setLocalAccount(account);
+          setAccountChecked(true);
           aiuserActive.current = account?.authType === "aiuser";
           passportActive.current = account?.authType === "passport_v4";
           if (
@@ -80,7 +115,13 @@ export function UserChip() {
           }
         }
       } catch {
-        if (!cancelled && epoch === requestEpoch.current) setLocalAccount(null);
+        if (!cancelled && epoch === requestEpoch.current) {
+          setLocalAccount(null);
+          setAccountUnavailable(true);
+          setAccountChecked(true);
+        }
+      } finally {
+        window.clearTimeout(timeout);
       }
     };
     const initialAccount = refreshLocalAccount();
@@ -142,19 +183,102 @@ export function UserChip() {
     window.dispatchEvent(new Event("aistory:account-changed"));
   }, []);
 
+  const passportEnabled =
+    passportProfile === "production" || passportProfile === "isolated-test";
+  const passportPending = passportProfile === undefined;
+
   if (!user && !localAccount) {
+    if (!accountChecked) {
+      // Homepage/header must distinguish "still checking" from signed-out.
+      return (
+        <span
+          data-account-state="loading"
+          aria-busy="true"
+          className="flex min-h-8 items-center gap-2 rounded-full border border-clay-900/15 px-3 py-1.5 text-xs text-clay-500"
+        >
+          <i className="fa-solid fa-spinner fa-spin text-[11px]" />
+          正在检查登录状态…
+        </span>
+      );
+    }
+    if (accountUnavailable) {
+      return (
+        <button type="button" className="rounded-full border border-clay-900/20 px-3 py-1.5 text-xs text-clay-600" onClick={() => window.dispatchEvent(new Event("aistory:account-changed"))}>
+          登录状态暂不可用 · 重新检查
+        </button>
+      );
+    }
     return (
-      <>
+      <div className="relative flex items-center">
         <button
           type="button"
-          onClick={() => setLoginOpen(true)}
-          className="flex min-h-8 items-center gap-2 rounded-full border border-ember-500/30 bg-ember-500/10 px-3 py-1.5 text-xs font-semibold text-ember-500 transition-colors hover:border-ember-500/55 hover:bg-ember-500/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ember-500/35"
-          aria-label={t("auth.loginOrRegister")}
-          title={t("auth.loginOrRegister")}
+          data-account-state="unauthenticated"
+          data-passport-entry={
+            passportPending
+              ? "checking"
+              : passportEnabled
+                ? "enabled"
+                : "unavailable"
+          }
+          disabled={passportLogin.busy}
+          aria-busy={passportLogin.busy || passportPending}
+          onClick={() => {
+            if (passportEnabled) {
+              // One click starts the official Passport popup directly; if the
+              // popup is closed or stalls, an explicit "在当前页登录" control
+              // below starts a fresh same-page attempt instead.
+              passportLogin.start();
+              return;
+            }
+            setLoginOpen(true);
+          }}
+          className="flex min-h-8 items-center gap-2 rounded-full border border-ember-500/30 bg-ember-500/10 px-3 py-1.5 text-xs font-semibold text-ember-500 transition-colors hover:border-ember-500/55 hover:bg-ember-500/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ember-500/35 disabled:opacity-60"
+          aria-label={
+            passportLogin.waiting
+              ? "等待灵号通行证登录"
+              : passportLogin.busy
+                ? "正在连接灵号通行证"
+                : t("auth.loginOrRegister")
+          }
+          title={
+            passportLogin.waiting
+              ? "等待灵号通行证登录"
+              : passportLogin.busy
+                ? "正在连接灵号通行证"
+                : t("auth.loginOrRegister")
+          }
         >
           <i className="fa-solid fa-mobile-screen-button text-[11px]" />
-          {t("auth.loginOrRegister")}
+          {passportLogin.busy
+            ? passportLogin.waiting
+              ? "等待灵号通行证登录…"
+              : "正在连接灵号通行证…"
+            : passportPending
+              ? "正在检查登录方式…"
+              : t("auth.loginOrRegister")}
         </button>
+        {(passportLogin.fallbackAvailable || passportLogin.notice) && (
+          <div className="absolute right-0 top-full z-50 mt-1 w-56 space-y-1">
+            {passportLogin.fallbackAvailable && (
+              <button
+                type="button"
+                data-passport-v4-same-page="true"
+                onClick={passportLogin.startSamePage}
+                className="w-full rounded-md border border-ember-500/35 bg-ember-500/10 px-2.5 py-1.5 text-[11px] font-medium text-ember-500 transition-colors hover:border-ember-500/60 hover:bg-ember-500/15"
+              >
+                在当前页登录
+              </button>
+            )}
+            {passportLogin.notice && (
+              <p
+                role="alert"
+                className="rounded-md bg-red-950/90 px-2.5 py-1.5 text-[11px] leading-snug text-red-100"
+              >
+                {passportLogin.notice}
+              </p>
+            )}
+          </div>
+        )}
         {loginOpen && (
           <AuthModal
             onClose={() => setLoginOpen(false)}
@@ -164,7 +288,7 @@ export function UserChip() {
             }}
           />
         )}
-      </>
+      </div>
     );
   }
 
@@ -201,7 +325,7 @@ export function UserChip() {
           localAccount?.authType === "aiuser"
             ? aiUserAccountLabel ?? label
             : localAccount?.authType === "passport_v4"
-              ? "灵号通行证 · 独立新账号空间 · 无旧积分"
+              ? "灵号通行证 · 已登录"
             : localAccount
             ? `${label} · ${localAccount.balance.toLocaleString("zh-CN")} 积分`
             : label
@@ -248,7 +372,7 @@ export function UserChip() {
             </button>
             {logoutFailed && <p role="alert" className="px-3.5 py-2 text-xs">退出尚未确认，请重试。</p>}
             {localAccount?.authType === "aiuser" && <Link href="/auth/aiuser" className="block px-3.5 py-2 text-xs">{aiUserAccountLabel}</Link>}
-            {localAccount?.authType === "passport_v4" && <Link href="/auth/linghao-passport-v4" className="block px-3.5 py-2 text-xs">灵号通行证 · 独立新账号空间 · 无旧积分</Link>}
+            {localAccount?.authType === "passport_v4" && <Link href="/auth/linghao-passport-v4" className="block px-3.5 py-2 text-xs">灵号通行证 · 已登录</Link>}
             {localAccount?.authType === "phone" && <Link href="/auth/aiuser" className="block px-3.5 py-2 text-xs">当前手机号账户 · AIUser 显式关联</Link>}
             {localAccount && (localAccount.authType === "phone" || localAccount.authType === "supabase") && (
               <p className="border-t border-cream-50/10 px-3.5 py-2 text-[10px] text-cream-50/45">

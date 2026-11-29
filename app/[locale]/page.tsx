@@ -22,6 +22,7 @@ import {
 } from "@/components/SettingsModal";
 import { analyzeImageDataUrl } from "@infiplot/ai-client";
 import { readStoredModelConfig, resolveEngineConfig } from "@/lib/clientModelConfig";
+import { fetchLocalModelCapabilities, preferSharedLocalModels, readLocalModelSource, resolveSharedVisionConfig } from "@/lib/local-models/client";
 import { STYLE_EXTRACTION_PROMPT } from "@/lib/styleExtraction";
 import { STORY_SHARE_STORAGE_KEY, parseStoryShareDoc } from "@/lib/storyShare";
 import { AUTH_ENABLED } from "@/lib/supabase/config";
@@ -450,10 +451,11 @@ async function resizeImageToDataUrl(file: File, maxDim = 768): Promise<string> {
 }
 
 // Shared by the StyleModal uploader, homepage image-start uploader, and the
-// post-login resume path. BYO model config runs fully in-browser; otherwise
-// the server route uses the configured vision provider.
+// post-login resume path. Personal BYO model config runs fully in-browser;
+// with no personal config the same-origin shared vision proxy is used when the
+// backend advertises the vision role; otherwise the server route remains.
 async function analyzeStoryImageFromDataUrl(resized: string): Promise<ParseStyleImageResponse> {
-  const modelCfg = readStoredModelConfig();
+  const modelCfg = preferSharedLocalModels() ? null : readStoredModelConfig();
   if (modelCfg) {
     const config = resolveEngineConfig(modelCfg, null);
     const raw = await analyzeImageDataUrl(
@@ -463,6 +465,16 @@ async function analyzeStoryImageFromDataUrl(resized: string): Promise<ParseStyle
     );
     return normalizeImageAnalysis(parseVisionJson(raw));
   }
+  const sharedVision = await resolveSharedVisionConfig();
+  if (sharedVision) {
+    const raw = await analyzeImageDataUrl(
+      sharedVision,
+      resized,
+      STYLE_EXTRACTION_PROMPT,
+    );
+    return normalizeImageAnalysis(parseVisionJson(raw));
+  }
+  if (readLocalModelSource() !== "auto") throw new Error("所选图像理解模型不可用，请检查设置中的配置来源。");
   const r = await fetch("/api/parse-style-image", {
     method: "POST",
     headers: {
@@ -935,6 +947,10 @@ function StyleModal({
 /* ---------- page ---------- */
 
 export default function HomePage() {
+  const [composeRequested, setComposeRequested] = useState(false);
+  useEffect(() => {
+    setComposeRequested(new URLSearchParams(window.location.search).get("compose") === "1");
+  }, []);
   const router = useRouter();
   const { t, locale, tArray } = useI18n();
   const lp = useLocalePath();
@@ -961,6 +977,16 @@ export default function HomePage() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<"general" | "models">("general");
   const [ttsConfigured, setTtsConfigured] = useState(false);
+  const [sharedModelsReady, setSharedModelsReady] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    void fetchLocalModelCapabilities().then((capabilities) => {
+      const mode = readLocalModelSource();
+      const usesShared = mode === "shared" || (mode === "auto" && !readStoredModelConfig());
+      if (!cancelled) setSharedModelsReady(usesShared && capabilities.enabled && !!capabilities.roles.text && !!capabilities.roles.image);
+    });
+    return () => { cancelled = true; };
+  }, [settingsOpen]);
   const [playerName, setPlayerName] = useState("");
   const [visionClickEnabled, setVisionClickEnabled] = useState(true);
   const [branchPrefetchDepth, setBranchPrefetchDepth] =
@@ -1454,7 +1480,7 @@ export default function HomePage() {
   // 规范的 overflow 传播而失效，wrapper 是最靠近溢出源（右下操作集群）的块级剪裁点。
   return (
     <>
-      <div className="md:hidden">
+      {!composeRequested && <div className="md:hidden">
         <div className="relative z-10 flex justify-end px-4 pt-3">
           <Link
             href={lp("/community")}
@@ -1467,8 +1493,8 @@ export default function HomePage() {
           </Link>
         </div>
         <MobileDreamFrameApp />
-      </div>
-      <div className={`hidden min-h-screen flex-col overflow-x-hidden transition-colors duration-300 md:flex ${theme === "night" ? "aistory-night" : "aistory-home-day"}`}>
+      </div>}
+      <div className={`${composeRequested ? "flex" : "hidden md:flex"} min-h-screen flex-col overflow-x-hidden transition-colors duration-300 ${theme === "night" ? "aistory-night" : "aistory-home-day"}`}>
       {/* ================== HEADER ================== */}
       <header className="mx-auto flex w-full max-w-[1640px] flex-wrap items-center justify-between gap-4 px-6 pt-7 md:px-16 md:pt-8">
         <span className="font-serif text-2xl md:text-[34px] leading-none tracking-tight text-clay-900">
@@ -1613,10 +1639,11 @@ export default function HomePage() {
                 rows={1}
                 placeholder=" "
                 spellCheck={false}
-                className="block w-full resize-none overflow-hidden border-b border-clay-900/25 bg-transparent py-3 md:py-4 pr-48 md:pr-56 font-serif text-lg md:text-2xl xl:text-[26px] xl:leading-[35px] lining-nums text-clay-900 outline-none transition-colors focus:border-ember-500"
+                aria-label={t("home.hero.title")}
+                className="block w-full resize-none overflow-hidden border-b border-clay-900/25 bg-transparent py-3 md:py-4 pr-0 md:pr-56 font-serif text-lg md:text-2xl xl:text-[26px] xl:leading-[35px] lining-nums text-clay-900 outline-none transition-colors focus:border-ember-500"
               />
               {!prompt && (
-                <div className="pointer-events-none absolute left-0 right-0 top-0 overflow-hidden whitespace-nowrap py-3 md:py-4 pr-48 md:pr-56 font-serif text-lg md:text-2xl xl:text-[26px] xl:leading-[35px] text-clay-400">
+                <div className="pointer-events-none absolute left-0 right-0 top-0 overflow-hidden whitespace-nowrap py-3 md:py-4 pr-0 md:pr-56 font-serif text-lg md:text-2xl xl:text-[26px] xl:leading-[35px] text-clay-400">
                   <Typewriter
                     phrase={phrases[phraseIdx] ?? ""}
                     onCycle={() =>
@@ -1641,7 +1668,7 @@ export default function HomePage() {
               />
               {/* 右下操作集群：载入剧情 + 开始，统一锚定 right-0，杜绝 right-[-...]
                   负偏移导致的移动端横向溢出。 */}
-              <div className="absolute right-0 bottom-2 md:bottom-3 flex items-center gap-2">
+              <div className="mt-3 flex items-center justify-end gap-2 md:absolute md:right-0 md:bottom-3 md:mt-0">
                 <button
                   type="button"
                   onClick={() => imageStoryRef.current?.click()}
@@ -1746,7 +1773,7 @@ export default function HomePage() {
           </div>
 
           {/* 平台积分生成状态：始终显示在可收起的提示卡之外，不随 hintClosed 隐藏。 */}
-          <PlatformGenerationNotice className="mx-auto mt-5 w-full max-w-full md:max-w-[1066px]" />
+          {!sharedModelsReady && <PlatformGenerationNotice className="mx-auto mt-5 w-full max-w-full md:max-w-[1066px]" />}
 
           <div
             data-home-information-card
@@ -1773,6 +1800,7 @@ export default function HomePage() {
 
             <div className={!hintClosed ? "mt-4 border-t border-clay-900/10 pt-3" : ""}>
               <UsageDisclosureNote
+                sharedLocal={sharedModelsReady}
                 action="start_custom"
                 audioEnabled={selectedAudioEnabled}
                 prefetchDepth={branchPrefetchDepth}
@@ -1891,7 +1919,7 @@ export default function HomePage() {
 
         <p
           className="mx-auto max-w-3xl text-center font-sans text-xs md:text-[13px] xl:text-[14.5px] leading-[1.85] text-clay-500"
-          dangerouslySetInnerHTML={{ __html: t("home.about.legalNotice", { analyticsOn }) }}
+          dangerouslySetInnerHTML={{ __html: t("home.about.legalNotice", { analyticsOn, sharedLocal: sharedModelsReady }) }}
         />
       </section>
 

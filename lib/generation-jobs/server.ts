@@ -1,17 +1,22 @@
 import "server-only";
 
 import { createHash, randomInt, randomUUID } from "node:crypto";
+import { cacheMediaBytes, readCachedMedia } from "@/lib/engine/mediaCache";
+import { finishScail2Motion, finishSeedVR2Motion, readScail2Source } from "@/lib/providers/comfyui/scail2Source";
 
 import {
   ComfyUIWorkflowSelectionUnavailableError,
   getComfyUIProviderConfig,
+  getScail2ProviderConfig,
+  getScail2RestorationConfig,
   queueRegisteredComfyUIWorkflow,
 } from "@/lib/providers/comfyui/server";
-import { getComfyUIWorkflowTemplate } from "@/lib/providers/comfyui/registry";
+import { getComfyUIWorkflowTemplate, getComfyUIWorkflowTemplateVersion } from "@/lib/providers/comfyui/registry";
 import {
   cancelComfyUIJob,
   getComfyUIHistory,
   mirrorComfyUIHistoryOutput,
+  releaseIdleScail2ModelCache,
 } from "@/lib/providers/comfyui/transport";
 import { validateComfyUIWorkflowRequest } from "@/lib/providers/comfyui/validation";
 import {
@@ -34,6 +39,7 @@ import {
 } from "./executionGate";
 import type {
   ComfyUIGenerationJobInput,
+  GenerationArtifact,
   GenerationJob,
   LocalMiniDramaImageJobInput,
   StoredGenerationJob,
@@ -58,6 +64,70 @@ function safeJob(job: StoredGenerationJob): GenerationJob {
   delete publicJob.input;
   delete publicJob.workflowFingerprint;
   return publicJob;
+}
+
+type ScailComfyJob = Extract<StoredGenerationJob, { provider: "comfyui" }>;
+
+async function deliverScailResult(job: ScailComfyJob, rawArtifact: GenerationArtifact): Promise<GenerationArtifact> {
+  const file = /^\/api\/aistory-cache\/media\/([a-f0-9]{64}\.mp4)$/i.exec(rawArtifact.url)?.[1];
+  if (!file || rawArtifact.contentType !== "video/mp4") throw new Error("SCAIL2 raw result is not a cached MP4.");
+  const raw = await readCachedMedia(file);
+  if (!raw) throw new Error("SCAIL2 raw result bytes are missing.");
+  const binding = job.input.scail2Restore ?? job.input.scail2;
+  if (!binding) throw new Error("SCAIL2 binding is missing.");
+  const original = await readScail2Source(binding.projectId, binding.motionAssetId, "motion-video");
+  const delivered = job.input.scail2Restore
+    ? await finishSeedVR2Motion(raw.body, original.bytes, job.input.scail2Restore.contentFrames)
+    : await finishScail2Motion(raw.body, original.bytes, job.input.scail2!.frames);
+  const cached = await cacheMediaBytes(delivered, "video/mp4");
+  return { url: cached.url, contentType: "video/mp4", bytes: delivered.byteLength };
+}
+
+const restorationReconciliations = new Map<string, Promise<void>>();
+
+/** GET-only recovery after process restart. Never creates a prompt or a new request ID. */
+export async function reconcileInterruptedScail2Restoration(jobId: string, projectId: number): Promise<void> {
+  const existing = restorationReconciliations.get(jobId);
+  if (existing) return existing;
+  const work = (async () => {
+    const job = await getStoredGenerationJob(jobId);
+    if (job?.provider !== "comfyui" || job.input.scail2Restore?.projectId !== projectId ||
+      job.status !== "interrupted" || !job.providerTaskId) return;
+    const selection = pinnedComfyUIWorkflowSelection(job);
+    if (!selection || selection.id !== "seedvr2-v1") return;
+    const template = await getComfyUIWorkflowTemplateVersion(selection, { includeDisabled: true });
+    if (!template || !template.version.workflow.outputNodeIds.includes("5")) return;
+    let config;
+    try { config = getScail2RestorationConfig(); }
+    catch { return; }
+    if (!config.enabled) return;
+    const history = await getComfyUIHistory(config, job.providerTaskId);
+    if (history.state === "failed") {
+      await updateStoredGenerationJob(job.id, (item) => {
+        if (item.status !== "interrupted") return;
+        item.status = "failed"; item.errorCode = "comfyui_execution_failed";
+        item.completedAt = new Date().toISOString(); item.retryable = false;
+      });
+      return;
+    }
+    if (history.state !== "succeeded") return;
+    const output = history.outputs.find((item) => item.nodeId === "5" && item.mediaKind === "video");
+    if (!output) return;
+    const rawArtifact = await mirrorComfyUIHistoryOutput(config, output);
+    let artifact = rawArtifact;
+    let deliveryUnavailable = false;
+    try { artifact = await deliverScailResult(job, rawArtifact); }
+    catch { deliveryUnavailable = true; }
+    await updateStoredGenerationJob(job.id, (item) => {
+      if (item.status !== "interrupted") return;
+      item.status = "succeeded"; item.progress = 100;
+      item.rawArtifact = rawArtifact; item.artifact = artifact;
+      if (deliveryUnavailable) item.notes = [...(item.notes ?? []), "delivery_unavailable"];
+      item.completedAt = new Date().toISOString(); item.retryable = false;
+    });
+  })().catch(() => undefined).finally(() => { restorationReconciliations.delete(jobId); });
+  restorationReconciliations.set(jobId, work);
+  await work;
 }
 
 function pinnedComfyUIWorkflowSelection(
@@ -145,6 +215,8 @@ function normalizeComfyInput(
     regenerationNonce: raw.force
       ? raw.regenerationNonce || randomUUID()
       : raw.regenerationNonce,
+    ...(raw.scail2 ? { scail2: structuredClone(raw.scail2) } : {}),
+    ...(raw.scail2Restore ? { scail2Restore: structuredClone(raw.scail2Restore) } : {}),
   };
 }
 
@@ -323,7 +395,7 @@ export class GenerationJobScheduler {
         workflowVersion: registered.version.version,
         workflowFingerprint: registered.version.fingerprint,
         attempts: 0,
-        maxAttempts: 2,
+        maxAttempts: input.scail2 || input.scail2Restore ? 1 : 2,
         retryable: false,
         provenance: {
           purpose: "foreground",
@@ -467,7 +539,10 @@ export class GenerationJobScheduler {
         );
       }
       await cancelComfyUIJob(
-        getComfyUIProviderConfig(),
+        job.provider === "comfyui" && job.input.scail2Restore
+          ? getScail2RestorationConfig()
+          : job.provider === "comfyui" && job.input.scail2
+            ? getScail2ProviderConfig() : getComfyUIProviderConfig(),
         job.providerTaskId,
         { runningPromptId: this.currentPromptId },
         this.fetcher,
@@ -567,6 +642,11 @@ export class GenerationJobScheduler {
       }
       const selection = pinnedComfyUIWorkflowSelection(job);
       if (!selection) throw new ComfyUIWorkflowSelectionUnavailableError();
+      const providerConfig = job.input.scail2Restore ? getScail2RestorationConfig()
+        : job.input.scail2 ? getScail2ProviderConfig() : getComfyUIProviderConfig();
+      if (job.input.scail2Restore) {
+        await releaseIdleScail2ModelCache(getScail2ProviderConfig(), providerConfig, this.fetcher);
+      }
       const queued = await queueRegisteredComfyUIWorkflow(
         selection,
         { ...job.input, purpose: "foreground" },
@@ -576,7 +656,7 @@ export class GenerationJobScheduler {
       const afterSubmit = await getStoredGenerationJob(job.id);
       if (afterSubmit?.cancelRequested) {
         await cancelComfyUIJob(
-          getComfyUIProviderConfig(),
+          providerConfig,
           queued.promptId,
           { runningPromptId: queued.promptId },
           this.fetcher,
@@ -596,11 +676,12 @@ export class GenerationJobScheduler {
       });
 
       const outputNodes = new Set(queued.outputNodeIds);
-      for (let poll = 0; poll < this.maxPolls; poll += 1) {
+      // Full SeedVR2 is independently verified to take over 55 minutes.
+      for (let poll = 0; poll < (job.input.scail2Restore ? Math.max(this.maxPolls, 5_400) : this.maxPolls); poll += 1) {
         const current = await getStoredGenerationJob(job.id);
         if (current?.status === "cancelled") return;
         const history = await getComfyUIHistory(
-          getComfyUIProviderConfig(),
+          providerConfig,
           queued.promptId,
           this.fetcher,
         );
@@ -616,15 +697,27 @@ export class GenerationJobScheduler {
                 : item.mediaKind === "video"),
           );
           if (!output) throw new Error("ComfyUI completed without an allowed output.");
-          const artifact = await mirrorComfyUIHistoryOutput(
-            getComfyUIProviderConfig(),
+          const rawArtifact = await mirrorComfyUIHistoryOutput(
+            providerConfig,
             output,
             this.fetcher,
           );
+          let artifact = rawArtifact;
+          let deliveryUnavailable = false;
+          if (job.input.scail2Restore || job.input.scail2) {
+            try {
+              artifact = await deliverScailResult(job, rawArtifact);
+            } catch {
+              // The expensive model result remains available for read-only repair.
+              deliveryUnavailable = true;
+            }
+          }
           await updateStoredGenerationJob(job.id, (item) => {
             item.status = "succeeded";
             item.progress = 100;
             item.artifact = artifact;
+            if (job.input.scail2 || job.input.scail2Restore) item.rawArtifact = rawArtifact;
+            if (deliveryUnavailable) item.notes = [...(item.notes ?? []), "delivery_unavailable"];
             item.retryable = false;
             item.completedAt = new Date().toISOString();
           });
@@ -636,7 +729,7 @@ export class GenerationJobScheduler {
         await delay(this.pollIntervalMs);
       }
       await cancelComfyUIJob(
-        getComfyUIProviderConfig(),
+        providerConfig,
         queued.promptId,
         { runningPromptId: this.currentPromptId },
         this.fetcher,

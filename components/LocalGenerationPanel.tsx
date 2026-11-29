@@ -2,6 +2,7 @@
 
 import Image from "next/image";
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { Scail2RemakePanel } from "@/components/Scail2RemakePanel";
 
 import {
   buildStudioGenerationRequest,
@@ -392,6 +393,8 @@ export function LocalGenerationPanel({
   );
 
   return (
+    <>
+    <Scail2RemakePanel projectId={projectId} onAssetAdopted={onAssetAdopted} />
     <section className="grid gap-4 p-4 xl:grid-cols-[minmax(0,420px)_minmax(0,1fr)]">
       <div className="ui-surface border p-4">
         <div className="flex items-center justify-between gap-3">
@@ -662,5 +665,6 @@ export function LocalGenerationPanel({
         </div>
       </div>
     </section>
+    </>
   );
 }

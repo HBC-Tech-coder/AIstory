@@ -13,6 +13,12 @@ export function isTrustedLoopbackMutationRequest(request: Request): boolean {
     const parsed = new URL(origin);
     const requestUrl = new URL(request.url);
     if (!isLoopbackHost(parsed.host)) return false;
+    const requestUrlMatchesPublicHost =
+      normalizedHost(requestUrl.host) === normalizedHost(host!) ||
+      (
+        isLoopbackHost(requestUrl.host) &&
+        requestUrl.port === parsed.port
+      );
     if (
       parsed.username ||
       parsed.password ||
@@ -20,7 +26,7 @@ export function isTrustedLoopbackMutationRequest(request: Request): boolean {
       parsed.search ||
       parsed.hash ||
       parsed.protocol !== requestUrl.protocol ||
-      normalizedHost(requestUrl.host) !== normalizedHost(host!)
+      !requestUrlMatchesPublicHost
     ) {
       return false;
     }

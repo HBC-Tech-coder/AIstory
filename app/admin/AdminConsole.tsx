@@ -6,6 +6,7 @@ import { AdminVideoStoryComposer } from "@/components/AdminVideoStoryComposer";
 import { AdminVideoWorkflowABPanel } from "@/components/AdminVideoWorkflowABPanel";
 import { AdminGpuCoordinatorPanel } from "@/components/AdminGpuCoordinatorPanel";
 import { AdminRoleManagementPanel } from "@/components/AdminRoleManagementPanel";
+import { runAdminConsoleAction } from "@/lib/admin/consoleAction";
 import type {
   AdminActorPublic,
   AdminSnapshot,
@@ -183,41 +184,29 @@ export function AdminConsole({
       setMessage("独立管理员当前仅开放只读控制台投影。");
       return;
     }
-    setBusy(true);
-    setMessage("");
-    const response = await fetch("/api/admin/actions", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
+    await runAdminConsoleAction(body, {
+      setBusy,
+      setMessage,
+      setSnapshot,
+      onSessionEnded: () => window.location.assign("/admin/login?state=session-ended"),
     });
-    if (response.status === 401 || response.status === 403) {
-      window.location.assign("/admin/login?state=session-ended");
-      return;
-    }
-    const result = await response.json() as {
-      error?: string;
-      snapshot?: AdminSnapshot;
-    };
-    setBusy(false);
-    if (!response.ok || !result.snapshot) {
-      setMessage(result.error || "操作失败");
-      return;
-    }
-    setSnapshot(result.snapshot);
-    setMessage("操作已完成并写入审计日志");
   }
 
   async function logout() {
-    const response = await fetch("/api/admin/session", {
-      method: "DELETE",
-      headers: { "Content-Type": "application/json" },
-      body: "{}",
-    });
-    window.location.assign(
-      response.ok
-        ? "/admin/login"
-        : "/admin/login?state=session-ended",
-    );
+    try {
+      const response = await fetch("/api/admin/session", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      window.location.assign(
+        response.ok
+          ? "/admin/login"
+          : "/admin/login?state=session-ended",
+      );
+    } catch {
+      setMessage("退出请求未完成，请检查连接后重试。");
+    }
   }
 
   const overview = snapshot.overview;

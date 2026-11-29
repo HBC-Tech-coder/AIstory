@@ -1,6 +1,7 @@
 "use client";
 
 import { type ReactNode, useEffect, useState } from "react";
+import Link from "next/link";
 import type { BranchPrefetchDepth, ProviderProtocol } from "@infiplot/types";
 import type {
   ByokPersistence,
@@ -27,6 +28,14 @@ import {
   readStoredTtsConfig,
   writeStoredTtsConfig,
 } from "@/lib/clientTtsConfig";
+import {
+  fetchLocalModelCapabilities,
+  readLocalModelSource,
+  writeLocalModelSource,
+  type LocalModelSource,
+  type LocalModelCapabilities,
+  type LocalModelRole,
+} from "@/lib/local-models/client";
 import {
   findTtsPreset,
   PAYG_PRESET_ID,
@@ -230,6 +239,12 @@ export function SettingsModal({
   const [ttsApiKey, setTtsApiKey] = useState<string>(initialTts?.apiKey ?? "");
   const [showTtsKey, setShowTtsKey] = useState(false);
 
+  // Read-only shared local-model status. Never writes storage and never
+  // exposes a key: the backend only reports enabled roles + model names.
+  const [modelSource, setModelSource] = useState<LocalModelSource>(readLocalModelSource);
+  const [sharedLocalModels, setSharedLocalModels] =
+    useState<LocalModelCapabilities | null>(null);
+
   const expectedPrefix = keyType === "payg" ? "sk-" : "tp-";
   const prefixMismatch =
     ttsApiKey.trim().length > 0 && !ttsApiKey.trim().startsWith(expectedPrefix);
@@ -239,6 +254,20 @@ export function SettingsModal({
   useEffect(() => {
     const id = requestAnimationFrame(() => setShown(true));
     return () => cancelAnimationFrame(id);
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetchLocalModelCapabilities()
+      .then((capabilities) => {
+        if (!cancelled) setSharedLocalModels(capabilities);
+      })
+      .catch(() => {
+        if (!cancelled) setSharedLocalModels(null);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const refreshHostedCredentials = async () => {
@@ -546,7 +575,8 @@ export function SettingsModal({
   // ── Global save / clear ──
   const save = () => {
     saveGeneral();
-    saveModels();
+    writeLocalModelSource(modelSource);
+    if (!usingShared) saveModels();
 
     const ttsConfigured = ttsApiKey.trim().length > 0;
     onSaved({
@@ -561,6 +591,7 @@ export function SettingsModal({
   const clearAll = () => {
     clearGeneral();
     clearModels();
+    writeLocalModelSource("auto");
     onSaved({
       playerName: "",
       visionClickEnabled: true,
@@ -586,6 +617,21 @@ export function SettingsModal({
           ? t("settings.models.visionModel")
           : t("settings.models.videoModel");
 
+  const sharedRoleLabels: Record<LocalModelRole, string> = {
+    text: "文字 / text",
+    image: "图片 / image",
+    vision: "识图 / vision",
+    speech: "语音 / speech",
+  };
+  const sharedRoles = sharedLocalModels?.enabled
+    ? (Object.keys(sharedRoleLabels) as LocalModelRole[]).filter(
+        (role) => Boolean(sharedLocalModels.roles[role]),
+      )
+    : [];
+  const personalModelOverride = modelSource === "personal" || (modelSource === "auto" && Boolean(initial));
+  const usingShared = !personalModelOverride && (modelSource === "shared" || !!sharedLocalModels?.enabled);
+  const sharedCoreReady = !!sharedLocalModels?.roles.text && !!sharedLocalModels?.roles.image;
+
   return (
     <div
       onMouseDown={close}
@@ -610,7 +656,7 @@ export function SettingsModal({
               {t("settings.title")}
             </span>
             <span className="text-[11px] text-clay-500 mt-1 tracking-wide">
-              {t("settings.subtitle")}
+              {usingShared ? "共享 API 由工作台管理；使用方式与游玩偏好保存在此浏览器" : t("settings.subtitle")}
             </span>
           </div>
           <button
@@ -770,15 +816,121 @@ export function SettingsModal({
               <div className="px-6 md:px-8 py-4 space-y-3">
                 <div className="rounded-sm border border-ember-500/25 bg-ember-500/5 p-3">
                   <p className="text-sm font-medium text-clay-900">
-                    {t("settings.models.byokTitle")}
+                    {usingShared ? "工作台共享 API" : t("settings.models.byokTitle")}
                   </p>
                   <p className="mt-1 text-[11px] leading-relaxed text-clay-500">
-                    {t("settings.models.costResponsibility")}
+                    {usingShared ? "费用计入工作台配置的服务商账户，不扣平台积分。" : t("settings.models.costResponsibility")}
                   </p>
                   <p className="mt-2 text-[11px] leading-relaxed text-clay-400">
                     {t("settings.models.callEstimate")}
                   </p>
                 </div>
+                <div
+                  data-shared-local-models={
+                    personalModelOverride
+                      ? "personal-override"
+                      : sharedLocalModels?.enabled
+                        ? "shared-enabled"
+                        : "shared-unavailable"
+                  }
+                  className="rounded-sm border border-clay-900/10 bg-cream-100/55 p-3"
+                >
+                  <div className="flex items-center justify-between gap-3">
+                    <p className="text-xs font-semibold text-clay-800">
+                      首页模型配置来源
+                    </p>
+                    <span className="text-[10px] uppercase tracking-wide text-clay-400">
+                      {personalModelOverride
+                        ? "个人配置"
+                        : sharedLocalModels?.enabled
+                          ? "共享配置"
+                          : "暂不可用"}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-[11px] leading-relaxed text-clay-500">
+                    {personalModelOverride
+                      ? "当前使用此浏览器的个人配置；可切换为共享配置。"
+                      : sharedLocalModels?.enabled
+                        ? "使用此工作台服务器配置的模型，局域网用户无需重复填写密钥。"
+                        : "共享模型暂不可用，请检查工作台的 AI 配置。"}
+                  </p>
+                  <label className="mt-2 block text-xs text-clay-700">
+                    使用方式
+                    <select aria-label="模型配置来源" className="mt-1 w-full border border-clay-900/15 bg-white p-2" value={modelSource} onChange={(event) => setModelSource(event.target.value as LocalModelSource)}>
+                      <option value="auto">自动：已有个人配置优先，否则使用共享配置</option>
+                      <option value="shared">使用工作台共享配置</option>
+                      <option value="personal">使用个人配置</option>
+                    </select>
+                  </label>
+                  {sharedLocalModels?.enabled ? (
+                    <div className={personalModelOverride ? "mt-2 opacity-60" : "mt-2"}>
+                      {sharedRoles.length > 0 ? (
+                        <div className="space-y-1">
+                          {sharedRoles.map((role) => (
+                            <div
+                              key={role}
+                              className="flex items-center justify-between gap-3 text-[10px] leading-4"
+                            >
+                              <span className="text-clay-400">
+                                {sharedRoleLabels[role]}
+                              </span>
+                              <span
+                                className="truncate text-right font-mono text-clay-700"
+                                title={sharedLocalModels.roles[role]?.model}
+                              >
+                                {sharedLocalModels.roles[role]?.model}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <p className="text-[10px] leading-4 text-clay-400">
+                          尚无可用模型
+                        </p>
+                      )}
+                      <Link
+                        href="/studio"
+                        className="mt-2 inline-flex items-center gap-1.5 text-[11px] text-ember-500 hover:text-ember-400 transition-colors"
+                      >
+                        <i className="fa-solid fa-arrow-up-right-from-square text-[10px]" />
+                        打开工作台 AI 配置
+                      </Link>
+                    </div>
+                  ) : null}
+                  <p className="mt-2 text-[10px] leading-4 text-clay-400">
+                    共享密钥保留在服务器；切换来源不会删除个人配置。
+                  </p>
+                </div>
+                {usingShared ? (
+                  <section aria-label="共享能力就绪状态" className="rounded-sm border border-clay-900/10 bg-cream-100/55 p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h3 className="text-sm font-semibold text-clay-800">互动游戏能力</h3>
+                      <span className={sharedCoreReady ? "text-xs text-emerald-700" : "text-xs text-amber-800"}>
+                        {sharedCoreReady ? "文字与图片已配置，可以开始剧情" : "共享文字或图片暂不可用，请检查工作台配置"}
+                      </span>
+                    </div>
+                    <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      {([
+                        ["text", "剧情生成", "开场、续写、选项与角色起名"],
+                        ["image", "画面生成", "角色立绘、场景与画面重绘"],
+                        ["vision", "图像理解", "图片开局、风格识别与画面提问"],
+                        ["speech", "角色配音", "按角色声线生成对白音频"],
+                      ] as const).map(([role, label, description]) => (
+                        <div key={role} className="border border-clay-900/10 bg-cream-50 p-3">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-sm text-clay-800">{label}</span>
+                            <span className={sharedLocalModels?.roles[role] ? "text-xs text-emerald-700" : "text-xs text-amber-800"}>
+                              {sharedLocalModels?.roles[role] ? "已接入" : "暂不可用"}
+                            </span>
+                          </div>
+                          <p className="mt-1 text-xs text-clay-500">{description}</p>
+                        </div>
+                      ))}
+                    </div>
+                    <p className="mt-3 text-xs leading-relaxed text-clay-500">保存后使用以上能力，无需填写个人 Key，也无需开启跨设备托管。已有视频仍可播放；实时视频生成尚未接入首页互动游戏。</p>
+                    <p className="mt-1 text-[11px] text-clay-400">此处显示服务器配置状态，实际调用仍受服务商权限、余额和网络状态影响。</p>
+                  </section>
+                ) : (<>
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   {(["device_byok", "hosted_byok"] as CredentialCustody[]).map((value) => (
                     <button
@@ -905,12 +1057,12 @@ export function SettingsModal({
                 )}
                 <p className="text-[11px] leading-relaxed text-clay-400">
                   <i className="fa-solid fa-shield-halved mr-1.5" />
-                  {t("settings.models.corsNotice")}
+                  {usingShared ? "以下为可选的个人配置。切换到个人配置后才会使用。" : t("settings.models.corsNotice")}
                 </p>
                 <div className="rounded-sm border border-clay-900/10 bg-cream-100/55 p-3">
                   <div className="flex items-center justify-between gap-3">
                     <p className="text-xs font-semibold text-clay-800">
-                      {t("settings.models.capabilitySummary")}
+                      {usingShared ? "个人配置检查（当前未使用）" : t("settings.models.capabilitySummary")}
                     </p>
                     <span
                       className={`text-[11px] ${
@@ -966,8 +1118,10 @@ export function SettingsModal({
                     {t("settings.models.diagnosticNoCall")}
                   </p>
                 </div>
+                </>)}
               </div>
 
+              {!usingShared && (<>
               <div className="border-t border-clay-900/8 mx-6 md:mx-8" />
 
               <div className="flex flex-col gap-3 px-6 md:px-8 py-5">
@@ -1371,6 +1525,7 @@ export function SettingsModal({
                   </a>
                 </div>
               </div>
+              </>)}
             </>
           )}
         </div>

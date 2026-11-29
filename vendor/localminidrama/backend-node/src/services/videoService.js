@@ -66,6 +66,11 @@ function rowToItem(r) {
     image_url: r.image_url,
     video_url: r.video_url,
     local_path: r.local_path,
+    resolution: r.resolution ?? null,
+    source_resolution: r.source_resolution ?? null,
+    output_width: r.output_width ?? null,
+    output_height: r.output_height ?? null,
+    original_local_path: r.original_local_path ?? null,
     status: r.status,
     task_id: r.task_id,
     error_msg: r.error_msg,
@@ -84,12 +89,12 @@ function getById(db, id) {
 
 const fs = require('fs');
 const path = require('path');
-const { spawnSync } = require('child_process');
 const { randomUUID } = require('crypto');
 const videoClient = require('./videoClient');
+const videoOutputPolicy = require('./videoOutputPolicy');
+const videoOutputMedia = require('./videoOutputMedia');
 const taskService = require('./taskService');
 const storageLayout = require('./storageLayout');
-const { getFfmpegPath, hasLocalFfmpeg } = require('../utils/ffmpegPath');
 
 /** @returns {{ dir: string, relPrefix: string }} 与图片 uploads 一致的工程子目录规则 */
 function resolveVideosDir(storagePath, projectSubdir) {
@@ -136,85 +141,8 @@ async function downloadVideoToLocal(storagePath, videoUrl, videoGenId, log, proj
   }
 }
 
-/** 与图生 aspectRatioToSize 对齐的归一化分辨率（偶数像素，便于 H.264） */
-function targetVideoPixelsForAspect(aspectRatio) {
-  const r = String(aspectRatio || '16:9').trim();
-  const map = {
-    '16:9': { w: 2560, h: 1440 },
-    '9:16': { w: 1440, h: 2560 },
-    '1:1': { w: 1920, h: 1920 },
-    '4:3': { w: 1920, h: 1440 },
-    '3:4': { w: 1440, h: 1920 },
-    '3:2': { w: 2560, h: 1708 },
-    '2:3': { w: 1708, h: 2560 },
-    '21:9': { w: 2560, h: 1080 },
-  };
-  if (map[r]) return map[r];
-  const m = r.match(/^(\d+)\s*:\s*(\d+)$/);
-  if (m) {
-    const a = parseInt(m[1], 10);
-    const b = parseInt(m[2], 10);
-    if (a > 0 && b > 0 && a !== b) {
-      if (a > b) {
-        const w = 2560;
-        const h = Math.max(2, Math.round((w * b) / a / 2) * 2);
-        return { w, h };
-      }
-      const h = 2560;
-      const w = Math.max(2, Math.round((h * a) / b / 2) * 2);
-      return { w, h };
-    }
-  }
-  return { w: 1280, h: 720 };
-}
-
-/**
- * 用 ffmpeg 将视频缩放并加黑边到固定分辨率，避免 Grok 等返回实际像素不一致导致连播时画面跳动。
- */
-function normalizeVideoFileToTargetPixels(absPath, tw, th, log, videoGenId) {
-  if (!absPath || !tw || !th || !fs.existsSync(absPath)) return false;
-  if (!hasLocalFfmpeg()) {
-    log.info('[视频] 未找到 ffmpeg，跳过画幅归一化', { videoGenId });
-    return false;
-  }
-  const ffmpeg = getFfmpegPath();
-  const vf = `scale=${tw}:${th}:force_original_aspect_ratio=decrease,pad=${tw}:${th}:(ow-iw)/2:(oh-ih)/2:black`;
-  const tmpOut = absPath + '.norm-' + randomUUID().slice(0, 8) + (path.extname(absPath) || '.mp4');
-  const baseArgs = ['-y', '-i', absPath, '-vf', vf, '-c:v', 'libx264', '-preset', 'fast', '-crf', '23', '-pix_fmt', 'yuv420p', '-movflags', '+faststart'];
-  let r = spawnSync(ffmpeg, [...baseArgs, '-c:a', 'copy', tmpOut], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
-  if (r.status !== 0) {
-    r = spawnSync(ffmpeg, [...baseArgs, '-an', tmpOut], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
-  }
-  if (r.status !== 0) {
-    log.warn('[视频] 画幅归一化失败（保留原文件）', {
-      videoGenId,
-      stderr: (r.stderr || '').slice(-500),
-    });
-    try {
-      fs.unlinkSync(tmpOut);
-    } catch (_) {}
-    return false;
-  }
-  try {
-    fs.unlinkSync(absPath);
-    fs.renameSync(tmpOut, absPath);
-    log.info('[视频] 已统一画幅尺寸', { videoGenId, w: tw, h: th });
-    return true;
-  } catch (e) {
-    log.warn('[视频] 替换归一化文件失败', { videoGenId, error: e.message });
-    try {
-      fs.unlinkSync(tmpOut);
-    } catch (_) {}
-    return false;
-  }
-}
-
-function maybeNormalizeVideoAfterDownload(storagePath, localPath, row, videoGenId, log) {
-  if (!localPath) return;
-  const abs = path.join(storagePath, localPath);
-  const dim = targetVideoPixelsForAspect(row.aspect_ratio);
-  normalizeVideoFileToTargetPixels(abs, dim.w, dim.h, log, videoGenId);
-}
+// 旧的「下载后强制把全部视频缩放/补边到 2560x1440 并覆盖源文件」逻辑已停用：
+// 低档保留原下载；高档统一走 videoOutputMedia.finalizeVideoOutput（4K 不改字节，2K 独立派生）。
 
 /** 防止同一 videoGenId 重复发起 poll（含重启恢复） */
 const activeVideoPolls = new Set();
@@ -227,7 +155,15 @@ function resolveStoragePath(cfg) {
 
 async function finalizeSuccessfulVideo(db, log, videoGenId, row, rowForAspect, videoUrl, logLabel, aiConfig = null) {
   const now = new Date().toISOString();
+  const fail = (errMsg) => {
+    setVideoGenFailed(db, videoGenId, errMsg, now);
+    if (row.task_id) taskService.updateTaskError(db, row.task_id, errMsg);
+    log.error('Video generation failed' + (logLabel ? ` (${logLabel})` : ''), { id: videoGenId, error: errMsg });
+    return { ok: false, error: errMsg };
+  };
   let localPath = null;
+  let media = null;
+  const highTier = videoOutputPolicy.isHighTierResolution(row.resolution);
   const requireAuthDownload = videoClient.isCheapSeedance2Provider(aiConfig?.provider || row?.provider);
   const downloadOpts = requireAuthDownload && aiConfig?.api_key
     ? { apiKey: aiConfig.api_key }
@@ -244,28 +180,60 @@ async function finalizeSuccessfulVideo(db, log, videoGenId, row, rowForAspect, v
       projectSubdir,
       downloadOpts
     );
-    maybeNormalizeVideoAfterDownload(storagePath, localPath, rowForAspect, videoGenId, log);
-  } catch (_) {}
+    if (localPath) {
+      media = await videoOutputMedia.finalizeVideoOutput({
+        storagePath,
+        localPath,
+        resolution: row.resolution,
+        aspectRatio: rowForAspect.aspect_ratio,
+        log,
+        videoGenId,
+      });
+    }
+  } catch (e) {
+    return fail('成片下载/校验异常：' + (e.message || '未知错误'));
+  }
 
   // 低价 Seedance2：成片 URL 需鉴权，本地下载失败则不可标为可播成功
   if (requireAuthDownload && !localPath) {
     const errMsg = '成片鉴权下载失败（请检查 API Key，或稍后重试继续查询）';
     log.warn('cheap_seedance2 auth download failed', { videoGenId, video_url: videoUrl });
-    setVideoGenFailed(db, videoGenId, errMsg, now);
-    if (row.task_id) taskService.updateTaskError(db, row.task_id, errMsg);
-    return { ok: false, error: errMsg };
+    return fail(errMsg);
   }
+  // 高档：必须成功下载原片并通过 probe / 派生校验，否则不 completed、不挂 storyboard
+  if (highTier && !localPath) {
+    return fail('高档成片下载失败（已保留上游任务，可稍后继续查询恢复）');
+  }
+  if (highTier && (!media || !media.ok)) {
+    return fail((media && media.error) || '高档成片处理失败');
+  }
+  if (media && media.ok) localPath = media.local_path;
+
+  const originalLocalPath = media && media.original_local_path ? media.original_local_path : localPath;
+  const sourceResolution = media ? media.source_resolution : null;
+  const outputWidth = media ? media.width : null;
+  const outputHeight = media ? media.height : null;
 
   try {
     db.prepare(
-      'UPDATE video_generations SET status = ?, video_url = ?, local_path = ?, completed_at = ?, updated_at = ? WHERE id = ?'
-    ).run('completed', videoUrl, localPath, now, now, videoGenId);
+      `UPDATE video_generations SET status = ?, video_url = ?, local_path = ?, original_local_path = ?,
+         source_resolution = ?, output_width = ?, output_height = ?, completed_at = ?, updated_at = ?
+       WHERE id = ?`
+    ).run(
+      'completed', videoUrl, localPath, originalLocalPath, sourceResolution,
+      outputWidth, outputHeight, now, now, videoGenId
+    );
   } catch (e) {
-    if ((e.message || '').includes('completed_at')) {
+    if (highTier) return fail('成片元数据保存失败：' + e.message);
+    try {
+      db.prepare(
+        'UPDATE video_generations SET status = ?, video_url = ?, local_path = ?, completed_at = ?, updated_at = ? WHERE id = ?'
+      ).run('completed', videoUrl, localPath, now, now, videoGenId);
+    } catch (e2) {
       db.prepare(
         'UPDATE video_generations SET status = ?, video_url = ?, local_path = ?, updated_at = ? WHERE id = ?'
       ).run('completed', videoUrl, localPath, now, videoGenId);
-    } else throw e;
+    }
   }
   if (row.storyboard_id) {
     try {
@@ -289,8 +257,12 @@ async function finalizeSuccessfulVideo(db, log, videoGenId, row, rowForAspect, v
     id: videoGenId,
     video_url: videoUrl,
     local_path: localPath,
+    original_local_path: originalLocalPath,
+    source_resolution: sourceResolution,
+    output_width: outputWidth,
+    output_height: outputHeight,
   });
-  return { ok: true, local_path: localPath };
+  return { ok: true, local_path: localPath, media };
 }
 
 async function pollProviderTaskAndFinalize(db, log, videoGenId, row, rowForAspect, providerTaskId, config) {
@@ -335,11 +307,20 @@ async function resumePollForVideoGeneration(db, log, videoGenId) {
   const providerTaskId = row.provider_task_id && String(row.provider_task_id).trim();
   if (!providerTaskId) return;
 
-  const config = videoClient.getDefaultVideoConfig(db, row.model);
+  const config = videoClient.getDefaultVideoConfig(db, row.model, row.ai_config_id);
+  if (videoOutputPolicy.isHighTierResolution(row.resolution) && config && (!videoOutputPolicy.isOfficialArkConfig(config) || !row.ai_config_id || row.model !== videoOutputPolicy.STANDARD_MODEL)) {
+    const message = '原视频服务配置已变化，请检查配置后再继续';
+    setVideoGenFailed(db, videoGenId, message, new Date().toISOString());
+    if (row.task_id) taskService.updateTaskError(db, row.task_id, message);
+    return;
+  }
   if (!config) {
     const now = new Date().toISOString();
-    setVideoGenFailed(db, videoGenId, '未配置视频模型', now);
-    if (row.task_id) taskService.updateTaskError(db, row.task_id, '未配置视频模型');
+    const errMsg = row.ai_config_id
+      ? '原视频配置已停用或模型已变更，无法继续该任务，请重新生成'
+      : '未配置视频模型';
+    setVideoGenFailed(db, videoGenId, errMsg, now);
+    if (row.task_id) taskService.updateTaskError(db, row.task_id, errMsg);
     return;
   }
 
@@ -488,10 +469,19 @@ async function processVideoGeneration(db, log, videoGenId) {
     const storageLocalPath = path.isAbsolute(cfg.storage?.local_path)
       ? cfg.storage.local_path
       : path.join(process.cwd(), cfg.storage?.local_path || './data/storage');
-    const config = videoClient.getDefaultVideoConfig(db, row.model);
+    const config = videoClient.getDefaultVideoConfig(db, row.model, row.ai_config_id);
+  if (videoOutputPolicy.isHighTierResolution(row.resolution) && config && (!videoOutputPolicy.isOfficialArkConfig(config) || !row.ai_config_id || row.model !== videoOutputPolicy.STANDARD_MODEL)) {
+    const message = '原视频服务配置已变化，请检查配置后再继续';
+    setVideoGenFailed(db, videoGenId, message, new Date().toISOString());
+    if (row.task_id) taskService.updateTaskError(db, row.task_id, message);
+    return;
+  }
     if (!config) {
-      setVideoGenFailed(db, videoGenId, '未配置视频模型', now);
-      if (row.task_id) taskService.updateTaskError(db, row.task_id, '未配置视频模型');
+      const errMsg = row.ai_config_id
+        ? '原视频配置已停用或模型已变更，无法继续该任务，请重新生成'
+        : '未配置视频模型';
+      setVideoGenFailed(db, videoGenId, errMsg, now);
+      if (row.task_id) taskService.updateTaskError(db, row.task_id, errMsg);
       return;
     }
     let reference_urls = null;
@@ -543,7 +533,9 @@ async function processVideoGeneration(db, log, videoGenId) {
       model: row.model,
       duration: effectiveDuration,
       aspect_ratio: rowForAspect.aspect_ratio,
-      resolution: row.resolution,
+      // 2k 持久化为 2k，但上游 API 只有 4k：发送 4k；4k 发送 4k
+      resolution: videoOutputPolicy.apiResolutionForRequest(row.resolution),
+      ai_config_id: row.ai_config_id,
       seed: row.seed,
       camera_fixed: row.camera_fixed,
       watermark: row.watermark,

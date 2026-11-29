@@ -8,6 +8,19 @@
 
 export const MOBILE_RETURN_TO = "/mobile";
 
+/** Search the published catalog locally while retaining original feed indexes. */
+export function searchMobileStories<T extends {
+  title: string;
+  outline: string;
+  subtitle: string;
+}>(stories: readonly T[], query: string): { story: T; index: number }[] {
+  const tokens = query.normalize("NFKC").toLocaleLowerCase().trim().split(/\s+/).filter(Boolean);
+  return stories.map((story, index) => ({ story, index })).filter(({ story }) => {
+    const searchable = `${story.title}\n${story.outline}\n${story.subtitle}`.normalize("NFKC").toLocaleLowerCase();
+    return tokens.every((token) => searchable.includes(token));
+  });
+}
+
 export type KeyedPreviewFeature =
   | "follow"
   | "nearby"

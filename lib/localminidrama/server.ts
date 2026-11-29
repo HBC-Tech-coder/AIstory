@@ -15,6 +15,9 @@ import {
   isLoopbackServiceUrl,
 } from "@/lib/creator-studio/capabilities";
 
+import { LOCAL_MINIDRAMA_OWNER_MAX_BINDINGS } from "./owner/registry";
+import { normalizeExplicitStoryboardDrafts } from "./storyboardDrafts";
+
 type LocalMiniDramaEnvelope<T> = {
   success?: boolean;
   data?: T;
@@ -160,6 +163,7 @@ function normalizeDraft(draft: DreamFrameMiniDramaDraft): DreamFrameMiniDramaDra
       script_content: episode.script_content?.trim() || episode.description || "",
       description: episode.description?.trim() || episode.script_content?.slice(0, 160) || "",
       duration: Number(episode.duration) || 0,
+      storyboards: normalizeExplicitStoryboardDrafts(episode.storyboards),
     }));
 
   return {
@@ -394,6 +398,158 @@ export async function getLocalMiniDramaProjectContext(
   };
 }
 
+const LIST_DEFAULT_PAGE_SIZE = 8;
+const LIST_MAX_PAGE_SIZE = 100;
+const LIST_READ_CONCURRENCY = 8;
+
+/** Browser-safe list projection. It never adds donor-only or owner fields. */
+export function toLocalMiniDramaListSummary(
+  drama: LocalMiniDramaDrama,
+): LocalMiniDramaDrama {
+  return {
+    id: drama.id,
+    title: drama.title,
+    description: drama.description,
+    genre: drama.genre,
+    style: drama.style,
+    total_episodes: drama.total_episodes ?? drama.episodes?.length ?? 0,
+    status: drama.status,
+    thumbnail: drama.thumbnail,
+    tags: drama.tags,
+    metadata: {
+      source: drama.metadata?.source,
+      thumbnail_name: drama.metadata?.thumbnail_name,
+      platform_variants: drama.metadata?.platform_variants,
+      aistory_branch_mode: drama.metadata?.aistory_branch_mode,
+      aistory_continuation: drama.metadata?.aistory_continuation,
+    },
+    created_at: drama.created_at,
+    updated_at: drama.updated_at,
+  };
+}
+
+function normalizeListPage(value: unknown): number {
+  const page = Number(value);
+  return Number.isSafeInteger(page) && page > 0 ? page : 1;
+}
+
+function normalizeListPageSize(value: unknown): number {
+  const pageSize = Number(value);
+  if (!Number.isSafeInteger(pageSize) || pageSize <= 0) {
+    return LIST_DEFAULT_PAGE_SIZE;
+  }
+  return Math.min(LIST_MAX_PAGE_SIZE, pageSize);
+}
+
+function isPositiveProjectId(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) > 0;
+}
+
+/**
+ * Read only the explicitly selected numeric project ids with a bounded worker
+ * pool. A single unavailable project is omitted rather than exposing or
+ * failing the whole owned set.
+ */
+async function readOwnedDramas(
+  projectIds: readonly number[],
+  readDrama: (projectId: number) => Promise<LocalMiniDramaDrama>,
+): Promise<LocalMiniDramaDrama[]> {
+  const results: Array<LocalMiniDramaDrama | undefined> = new Array(
+    projectIds.length,
+  );
+  let cursor = 0;
+  const workers = Array.from(
+    { length: Math.min(LIST_READ_CONCURRENCY, projectIds.length) },
+    async () => {
+      for (;;) {
+        const index = cursor;
+        cursor += 1;
+        if (index >= projectIds.length) return;
+        try {
+          results[index] = await readDrama(projectIds[index]!);
+        } catch {
+          results[index] = undefined;
+        }
+      }
+    },
+  );
+  await Promise.all(workers);
+  return results.filter(
+    (item): item is LocalMiniDramaDrama => item !== undefined,
+  );
+}
+
+/**
+ * Owner-scoped list over already-bound numeric project ids.
+ *
+ * This is the only list used by the ordinary user route. It never asks the
+ * donor for a global page, so an unbound/wrong-owner title, count or metadata
+ * is never fetched for the response. Pagination and the safe browser DTO are
+ * preserved within the owned set and work is capped by the owner registry
+ * binding limit.
+ */
+export async function listOwnedLocalMiniDramaDramas(params: {
+  projectIds: readonly number[];
+  page?: number;
+  pageSize?: number;
+  keyword?: string;
+  readDrama?: (projectId: number) => Promise<LocalMiniDramaDrama>;
+}): Promise<LocalMiniDramaListResult> {
+  const page = normalizeListPage(params.page);
+  const pageSize = normalizeListPageSize(params.pageSize);
+  const start = (page - 1) * pageSize;
+  const keyword = (params.keyword ?? "").trim().toLowerCase();
+  const projectIds = [
+    ...new Set(
+      params.projectIds.filter((projectId): projectId is number =>
+        isPositiveProjectId(projectId),
+      ),
+    ),
+  ]
+    .sort((left, right) => left - right)
+    .slice(0, LOCAL_MINIDRAMA_OWNER_MAX_BINDINGS);
+  const readDrama = params.readDrama ?? getLocalMiniDramaDrama;
+
+  if (keyword) {
+    const dramas = await readOwnedDramas(projectIds, readDrama);
+    const matched = dramas.filter((drama) =>
+      `${String(drama.title ?? "")}\n${String(drama.description ?? "")}`
+        .toLowerCase()
+        .includes(keyword),
+    );
+    return {
+      items: matched
+        .slice(start, start + pageSize)
+        .map(toLocalMiniDramaListSummary),
+      pagination: {
+        page,
+        page_size: pageSize,
+        total: matched.length,
+        total_pages: Math.ceil(matched.length / pageSize),
+      },
+    };
+  }
+
+  const dramas = await readOwnedDramas(
+    projectIds.slice(start, start + pageSize),
+    readDrama,
+  );
+  return {
+    items: dramas.map(toLocalMiniDramaListSummary),
+    pagination: {
+      page,
+      page_size: pageSize,
+      total: projectIds.length,
+      total_pages: Math.ceil(projectIds.length / pageSize),
+    },
+  };
+}
+
+/**
+ * Legacy operator/maintenance read of the donor's global page. It must never
+ * back the ordinary user route: it includes unbound titles. Owner-scoped
+ * callers use `listOwnedLocalMiniDramaDramas`.
+ */
 export async function listLocalMiniDramaDramas(
   params: { page?: number; pageSize?: number; keyword?: string } = {},
 ): Promise<LocalMiniDramaListResult> {
@@ -406,34 +562,59 @@ export async function listLocalMiniDramaDramas(
     pagination: LocalMiniDramaListResult["pagination"];
   }>(`/dramas?${search.toString()}`, { method: "GET" });
   return {
-    items: (data.items || []).map((drama) => ({
-      id: drama.id,
-      title: drama.title,
-      description: drama.description,
-      genre: drama.genre,
-      style: drama.style,
-      total_episodes: drama.total_episodes ?? drama.episodes?.length ?? 0,
-      status: drama.status,
-      thumbnail: drama.thumbnail,
-      tags: drama.tags,
-      metadata: {
-        source: drama.metadata?.source,
-        thumbnail_name: drama.metadata?.thumbnail_name,
-        platform_variants: drama.metadata?.platform_variants,
-        aistory_branch_mode: drama.metadata?.aistory_branch_mode,
-        aistory_continuation: drama.metadata?.aistory_continuation,
-      },
-      created_at: drama.created_at,
-      updated_at: drama.updated_at,
-    })),
+    items: (data.items || []).map(toLocalMiniDramaListSummary),
     pagination: data.pagination,
   };
 }
 
+function assertCreatedDramaId(
+  drama: LocalMiniDramaDrama,
+): LocalMiniDramaDrama {
+  if (!Number.isSafeInteger(drama.id) || drama.id <= 0) {
+    throw new Error("LocalMiniDrama returned an invalid numeric project id.");
+  }
+  return drama;
+}
+
+export function toLocalMiniDramaCreateResult(
+  rawDrama: LocalMiniDramaDrama,
+): LocalMiniDramaCreateResult {
+  const drama = assertCreatedDramaId(rawDrama);
+  const { frontendUrl } = getLocalMiniDramaConfig();
+  return {
+    drama,
+    frontendUrl,
+    detailUrl: `${frontendUrl}/drama/${drama.id}`,
+    filmUrl: `${frontendUrl}/film/${drama.id}`,
+  };
+}
+
+/** Read one donor drama by its numeric id; used only for bound replay. */
+export async function getLocalMiniDramaDrama(
+  projectId: number,
+  fetcher: typeof fetch = fetch,
+): Promise<LocalMiniDramaDrama> {
+  if (!Number.isSafeInteger(projectId) || projectId <= 0) {
+    throw new Error("LocalMiniDrama project id must be a positive integer.");
+  }
+  const { backendUrl, frontendUrl } = getLocalMiniDramaConfig();
+  if (!isLoopbackServiceUrl(backendUrl) || !isLoopbackServiceUrl(frontendUrl)) {
+    throw new Error("LocalMiniDrama reads are restricted to loopback services.");
+  }
+  return callLocalMiniDrama<LocalMiniDramaDrama>(
+    `/dramas/${projectId}`,
+    {
+      method: "GET",
+      signal: AbortSignal.timeout(5_000),
+    },
+    fetcher,
+  );
+}
+
 export async function createLocalMiniDramaDraft(
   rawDraft: DreamFrameMiniDramaDraft,
+  fetcher: typeof fetch = fetch,
 ): Promise<LocalMiniDramaCreateResult> {
-  const { frontendUrl } = getLocalMiniDramaConfig();
   const draft = normalizeDraft(rawDraft);
   const created = await callLocalMiniDrama<LocalMiniDramaDrama>("/dramas", {
     method: "POST",
@@ -455,7 +636,8 @@ export async function createLocalMiniDramaDraft(
         aistory_continuation: draft.continuation,
       },
     }),
-  });
+  }, fetcher);
+  assertCreatedDramaId(created);
 
   await callLocalMiniDrama(`/dramas/${created.id}/outline`, {
     method: "PUT",
@@ -475,32 +657,76 @@ export async function createLocalMiniDramaDraft(
         aistory_continuation: draft.continuation,
       },
     }),
-  });
+  }, fetcher);
 
   if (draft.characters.length > 0) {
     await callLocalMiniDrama(`/dramas/${created.id}/characters`, {
       method: "PUT",
       body: JSON.stringify({ characters: draft.characters }),
-    });
+    }, fetcher);
   }
 
   if (draft.episodes.length > 0) {
     await callLocalMiniDrama(`/dramas/${created.id}/episodes`, {
       method: "PUT",
-      body: JSON.stringify({ episodes: draft.episodes }),
-    });
+      body: JSON.stringify({
+        episodes: draft.episodes.map(({ storyboards: _storyboards, ...episode }) => episode),
+      }),
+    }, fetcher);
   }
 
-  const drama = await callLocalMiniDrama<LocalMiniDramaDrama>(`/dramas/${created.id}`, {
+  let drama = await callLocalMiniDrama<LocalMiniDramaDrama>(`/dramas/${created.id}`, {
     method: "GET",
-  });
+  }, fetcher);
+  if (drama.id !== created.id) {
+    throw new Error("LocalMiniDrama project identity changed during create.");
+  }
 
-  return {
-    drama,
-    frontendUrl,
-    detailUrl: `${frontendUrl}/drama/${created.id}`,
-    filmUrl: `${frontendUrl}/film/${created.id}`,
-  };
+  const explicitStoryboardCount = draft.episodes.reduce(
+    (total, episode) => total + (episode.storyboards?.length || 0),
+    0,
+  );
+  if (explicitStoryboardCount > 0) {
+    const donorEpisodeIds = new Map<number, number>();
+    for (const episode of drama.episodes || []) {
+      const episodeNumber = Number(episode.episode_number);
+      const episodeId = Number(episode.id);
+      if (
+        Number.isSafeInteger(episodeNumber) &&
+        episodeNumber > 0 &&
+        Number.isSafeInteger(episodeId) &&
+        episodeId > 0 &&
+        !donorEpisodeIds.has(episodeNumber)
+      ) {
+        donorEpisodeIds.set(episodeNumber, episodeId);
+      }
+    }
+
+    for (const episode of draft.episodes) {
+      if (!episode.storyboards?.length) continue;
+      const donorEpisodeId = donorEpisodeIds.get(episode.episode_number);
+      if (!donorEpisodeId) {
+        throw new Error(
+          "LocalMiniDrama did not return the created episode binding for storyboards.",
+        );
+      }
+      for (const storyboard of episode.storyboards) {
+        await callLocalMiniDrama("/storyboards", {
+          method: "POST",
+          body: JSON.stringify({ ...storyboard, episode_id: donorEpisodeId }),
+        }, fetcher);
+      }
+    }
+
+    drama = await callLocalMiniDrama<LocalMiniDramaDrama>(`/dramas/${created.id}`, {
+      method: "GET",
+    }, fetcher);
+    if (drama.id !== created.id) {
+      throw new Error("LocalMiniDrama project identity changed after storyboard create.");
+    }
+  }
+
+  return toLocalMiniDramaCreateResult(drama);
 }
 
 export async function requestLocalMiniDramaStoryGeneration(input: {

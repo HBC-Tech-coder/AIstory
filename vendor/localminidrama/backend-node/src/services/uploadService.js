@@ -4,6 +4,25 @@ const path = require('path');
 const https = require('https');
 const http = require('http');
 const { randomUUID } = require('crypto');
+const { ARK_CDN_HOST, createProviderLookup } = require('./mediaToolsDownload');
+
+let arkImageLookup;
+function lookupArkImage(hostname, options, callback) {
+  if (!arkImageLookup) arkImageLookup = createProviderLookup();
+  arkImageLookup(hostname).then((entries) => {
+    const first = Array.isArray(entries) ? entries[0] : entries;
+    if (!first || typeof first.address !== 'string') {
+      callback(new Error('provider_dns_unavailable'));
+      return;
+    }
+    callback(null, first.address, first.family || 4);
+  }, () => callback(new Error('provider_dns_unavailable')));
+}
+
+function shouldPinArkImage(parsed) {
+  return parsed.protocol === 'https:' && parsed.hostname === ARK_CDN_HOST &&
+    (parsed.port === '' || parsed.port === '443');
+}
 
 /**
  * 用 Node.js 原生 http/https 模块下载 URL 到 Buffer。
@@ -25,6 +44,13 @@ function downloadBufferViaNodeHttp(url, timeoutMs = 30000, redirectCount = 0) {
       },
       timeout: timeoutMs,
     };
+    // The signed Ark image is a GET after provider submission. Pin only this
+    // exact CDN host when the workstation resolver returns a TUN fake IP;
+    // Node keeps the original hostname for HTTPS certificate validation.
+    if (shouldPinArkImage(parsed)) {
+      options.family = 4;
+      options.lookup = lookupArkImage;
+    }
     const req = mod.request(options, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
         const location = res.headers.location.startsWith('http')
@@ -254,4 +280,5 @@ module.exports = {
   downloadImageToLocal,
   uploadToImageProxy,
   uploadLocalImageToProxy,
+  _internals: { shouldPinArkImage, downloadBufferViaNodeHttp },
 };

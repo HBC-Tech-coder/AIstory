@@ -1,6 +1,7 @@
 export type CreatorStudioModuleId =
   | "aistory-script"
   | "local-generation"
+  | "park-comfy-production"
   | "case-review"
   | "steam-video-plan"
   | "projects"
@@ -11,6 +12,8 @@ export type CreatorStudioModuleId =
   | "canvas"
   | "tasks"
   | "media"
+  | "multimodal-understanding"
+  | "multimodal-generation"
   | "models";
 
 export type CreatorStudioModuleSource = "aistory" | "localminidrama";
@@ -41,6 +44,16 @@ export const CREATOR_STUDIO_MODULES: readonly CreatorStudioModuleDefinition[] = 
     shortLabel: "生成",
     description: "使用受控 ComfyUI 模板生成图片并查看统一任务状态。",
     icon: "fa-wand-magic-sparkles",
+    source: "aistory",
+    requiresProject: false,
+  },
+  {
+    id: "park-comfy-production",
+    label: "Park Comfy 本地制作",
+    shortLabel: "本地制作",
+    description:
+      "显式 park-comfy 本地视频制作接缝；不是 Seedance，未配置视频执行时不发请求。",
+    icon: "fa-clapperboard",
     source: "aistory",
     requiresProject: false,
   },
@@ -135,6 +148,24 @@ export const CREATOR_STUDIO_MODULES: readonly CreatorStudioModuleDefinition[] = 
     requiresProject: false,
   },
   {
+    id: "multimodal-understanding",
+    label: "多模态理解",
+    shortLabel: "理解",
+    description: "分析文字、图片、视频和音频，提取信息并继续追问。",
+    icon: "fa-eye",
+    source: "aistory",
+    requiresProject: false,
+  },
+  {
+    id: "multimodal-generation",
+    label: "多模态生成",
+    shortLabel: "多模态",
+    description: "创作文字、图片、视频、配音和环境音效，预览并下载生成结果。",
+    icon: "fa-layer-group",
+    source: "aistory",
+    requiresProject: false,
+  },
+  {
     id: "models",
     label: "模型配置",
     shortLabel: "模型",
@@ -179,8 +210,11 @@ export function resolveCreatorStudioModuleUrl(
   if (
     moduleId === "aistory-script"
     || moduleId === "local-generation"
+    || moduleId === "park-comfy-production"
     || moduleId === "case-review"
     || moduleId === "steam-video-plan"
+    || moduleId === "multimodal-understanding"
+    || moduleId === "multimodal-generation"
     || moduleId === "models"
   ) {
     return { url: "", needsProject: false };

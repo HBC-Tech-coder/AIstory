@@ -1,0 +1,28 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const Database = require('better-sqlite3');
+const {saveSoundConfig} = require('../src/services/mediaToolsSoundConfig');
+test('sound setup isolates the new credential and never changes Ark/default flags', () => {
+  const db = new Database(':memory:');
+  db.exec(`CREATE TABLE ai_service_configs (id INTEGER PRIMARY KEY AUTOINCREMENT, service_type TEXT,provider TEXT,api_protocol TEXT,name TEXT,base_url TEXT,api_key TEXT,model TEXT,default_model TEXT,endpoint TEXT,query_endpoint TEXT,priority INTEGER,is_default INTEGER,is_active INTEGER,settings TEXT,created_at TEXT,updated_at TEXT,deleted_at TEXT);`);
+  db.prepare('INSERT INTO ai_service_configs (service_type,provider,api_key,base_url,is_default,is_active,model) VALUES (?,?,?,?,?,?,?)').run('text','volcengine','original-test-key','https://ark.cn-beijing.volces.com/api/v3',1,1,'["deepseek-v4-flash-ga-260731"]');
+  const before = db.prepare('SELECT * FROM ai_service_configs WHERE id=1').get();
+  const logs = []; const log = {info:(...args)=>logs.push(args)};
+  const args = {db, log, cfg:{}, body:{apiKey:'sound-test-key-value-123'}};
+  const result = saveSoundConfig(args);
+  assert.equal(result.configured,true);
+  assert.equal(result.model,'seed-audio-1.0');
+  assert.equal(JSON.stringify(result).includes(args.body.apiKey),false);
+  assert.equal(JSON.stringify(logs).includes(args.body.apiKey),false);
+  assert.deepEqual(db.prepare('SELECT * FROM ai_service_configs WHERE id=1').get(),before);
+  const row = db.prepare("SELECT * FROM ai_service_configs WHERE service_type='sound'").get();
+  assert.equal(row.is_default,0);
+  assert.equal(row.api_key,args.body.apiKey);
+  saveSoundConfig({...args,body:{apiKey:'updated-sound-test-key-456'}});
+  assert.equal(db.prepare("SELECT count(*) n FROM ai_service_configs WHERE service_type='sound'").get().n,1);
+  assert.deepEqual(db.prepare('SELECT * FROM ai_service_configs WHERE id=1').get(),before);
+  assert.throws(()=>saveSoundConfig({...args,cfg:{vendor_lock:{enabled:true}}}),/锁定/);
+  assert.throws(()=>saveSoundConfig({...args,body:{apiKey:'valid-enough-key',base_url:'https://evil.invalid'}}));
+  db.close();
+});

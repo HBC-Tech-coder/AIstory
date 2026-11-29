@@ -220,6 +220,7 @@ function ensureAllColumns(database) {
     { name: 'time',             type: 'TEXT' },
     { name: 'prompt',           type: 'TEXT' },
     { name: 'polished_prompt',  type: 'TEXT' },  // 文字AI润色后的完整四视图图片提示词，生图时直接使用
+    { name: 'polished_prompt_single', type: 'TEXT' }, // 文字AI润色后的单图图片提示词（与四宫格 polished_prompt 独立，旧值不回填）
     { name: 'image_url',        type: 'TEXT' },
     { name: 'local_path',       type: 'TEXT' },
     { name: 'extra_images',     type: 'TEXT' },
@@ -356,6 +357,11 @@ function ensureAllColumns(database) {
     { name: 'reference_image_urls', type: 'TEXT' },
     { name: 'video_url',            type: 'TEXT' },
     { name: 'local_path',           type: 'TEXT' },
+    { name: 'original_local_path',  type: 'TEXT' },   // 高档原片路径（2K 派生时保留）
+    { name: 'source_resolution',    type: 'TEXT' },   // 源分辨率（高档为 4k）
+    { name: 'output_width',         type: 'INTEGER' }, // 最终成片真实宽度
+    { name: 'output_height',        type: 'INTEGER' }, // 最终成片真实高度
+    { name: 'ai_config_id',         type: 'INTEGER' }, // server 选定的视频配置（pin 恢复）
     { name: 'status',               type: 'TEXT' },
     { name: 'task_id',              type: 'TEXT' },
     { name: 'provider_task_id',     type: 'TEXT' },

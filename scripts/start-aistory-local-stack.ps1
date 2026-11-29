@@ -266,7 +266,9 @@ if (($results | Where-Object State -ne "ready").Count -gt 0) {
 
 $bridgeChecks = @(
   @{ Url = "http://127.0.0.1:4200/api/localminidrama/status"; ExpectedStatus = 200 },
-  @{ Url = "http://127.0.0.1:4200/api/localminidrama/dramas"; ExpectedStatus = 200 },
+  # The ordinary project list now requires a verified owner session, so an
+  # unauthenticated operator probe must be 401 rather than a donor title list.
+  @{ Url = "http://127.0.0.1:4200/api/localminidrama/dramas"; ExpectedStatus = 401 },
   @{ Url = "http://127.0.0.1:4200/studio"; ExpectedStatus = 200 }
 )
 

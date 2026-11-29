@@ -189,8 +189,8 @@ export const zhCN = {
       betaUsers: "内 测 用 户 群",
       qqGroupLabel: "QQ群号：",
       qqGroupAlt: "AIstory 公测交流群 QQ 群二维码（群号 575404333）",
-      legalNotice: (params: { analyticsOn?: boolean }) => {
-        const base = `公测期间本产品可免费使用，但稳定性可能会随并发用户数量而有波动。<br />公测期间生成的内容不会在服务器上保存。如需留存，请在游玩结束后使用导出图集或分享剧情功能保存您的游玩体验。<br />AI 生成的内容不代表本团队立场。`;
+      legalNotice: (params: { analyticsOn?: boolean; sharedLocal?: boolean }) => {
+        const base = params.sharedLocal ? "工作台共享模型生成的文字与图片会保存在本机服务器。同一公开故事、相同分支和设置可直接复用；个人开局按会话隔离。游玩进度与偏好仍保存在当前浏览器。AI 生成内容不代表本团队立场。" : `公测期间本产品可免费使用，但稳定性可能会随并发用户数量而有波动。<br />公测期间生成的内容不会在服务器上保存。如需留存，请在游玩结束后使用导出图集或分享剧情功能保存您的游玩体验。<br />AI 生成的内容不代表本团队立场。`;
         if (params.analyticsOn) {
           return `${base}<br />本站使用开源的 <a href="https://umami.is/" target="_blank" rel="noopener noreferrer">Umami</a> 进行隐私友好的匿名访问与交互统计：不使用 Cookie、不收集个人信息、不发送任何您输入的内容、不做跨站追踪。`;
         }

@@ -35,8 +35,10 @@ export function coerceBranchPrefetchDepth(
   value: unknown,
   fallback: BranchPrefetchDepth = DEFAULT_BRANCH_PREFETCH_DEPTH,
 ): BranchPrefetchDepth {
-  const numeric = Number(value);
-  return numeric === 0 || numeric === 1 || numeric === 2 ? numeric : fallback;
+  if (value === 0 || value === "0") return 0;
+  if (value === 1 || value === "1") return 1;
+  if (value === 2 || value === "2") return 2;
+  return fallback;
 }
 
 export function clampBranchPrefetchDepth(

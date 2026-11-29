@@ -115,31 +115,27 @@ export function useCanvasCrud(deps) {
     const dramaId = drama.value?.id
     if (!dramaId) throw new Error('项目未加载')
 
-    const list = drama.value.episodes || []
-    const nextNum = list.length > 0
-      ? Math.max(...list.map((ep) => Number(ep.episode_number) || 0), 0) + 1
-      : 1
-    const title = (form.title || '').trim() || `第${nextNum}集`
-
-    const updated = list.map((ep, i) => ({
-      episode_number: ep.episode_number ?? i + 1,
-      title: ep.title || `第${ep.episode_number ?? i + 1}集`,
-      script_content: ep.script_content || '',
-      description: ep.description ?? null,
-      duration: ep.duration ?? 0,
-    }))
-    updated.push({
-      episode_number: nextNum,
+    const title = (form.title || '').trim()
+    // 追加模式：编号由后端在事务内分配，前端不再用可能过期的 nextNum 参与写入。
+    const res = await dramaAPI.appendEpisodes(dramaId, [{
       title,
       script_content: '',
       description: null,
       duration: 0,
-    })
-
-    await dramaAPI.saveEpisodes(dramaId, updated)
+    }])
+    const created = res?.episodes?.[0]
+    if (!created?.id) throw new Error('后端未返回新增分集')
+    let displayTitle = title
+    if (!displayTitle) {
+      displayTitle = `第${created.episode_number}集`
+      // 自动标题使用后端实际编号，按实际 id 定向更新（不影响其它分集）。
+      await dramaAPI.saveEpisodes(dramaId, [{ id: created.id, title: displayTitle }])
+    }
     await refreshCanvas()
 
-    const newEp = (drama.value?.episodes || []).find((ep) => Number(ep.episode_number) === nextNum)
+    const newEp = (drama.value?.episodes || []).find(
+      (ep) => Number(ep.id) === Number(created.id)
+    )
     if (newEp?.id) {
       filterEpisodeId.value = newEp.id
       const pos = pendingFlowPosition.value
@@ -147,7 +143,7 @@ export function useCanvasCrud(deps) {
       await refreshCanvas()
     }
     pendingFlowPosition.value = null
-    ElMessage.success(`已添加${title}`)
+    ElMessage.success(`已添加${displayTitle}`)
   }
 
   async function createCharacter(form) {

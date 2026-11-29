@@ -410,28 +410,27 @@ async function testConnection(opts) {
       },
       body: JSON.stringify(body),
     });
-    // 401/403 = key 无效；其他状态（含 400 参数错误、429 限流等）表示已联通
-    if (res.status === 401 || res.status === 403) {
-      const text = await res.text();
-      let errMsg = `API Key 无效 (${res.status})`;
-      try {
-        const j = JSON.parse(text);
-        errMsg = j.error?.message || j.message || errMsg;
-      } catch {}
-      throw new Error(errMsg);
-    }
+    // 任何非 2xx 都必须失败：Ark 404 ModelNotOpen / 429 / 5xx 不能算联通。
+    // 只按状态码分类，绝不把供应商原始报文、accountID/requestID/endpoint 回显给用户。
     if (!res.ok) {
-      // 其他 4xx/5xx：如果能解析出明确的 auth 错误才拒绝，否则视为联通
-      const text = await res.text();
-      let parsed = null;
-      try { parsed = JSON.parse(text); } catch {}
-      const msg = parsed?.error?.message || parsed?.message || '';
-      const lmsg = msg.toLowerCase();
-      const isAuthErr = lmsg.includes('unauthorized') || lmsg.includes('invalid api key')
-        || lmsg.includes('authentication') || lmsg.includes('forbidden');
-      if (isAuthErr) throw new Error(`API Key 无效: ${msg || res.status}`);
-      // 其他错误（如模型不支持某个 API 参数）说明网络通、key 有效
-      return;
+      let bodyText = '';
+      try { bodyText = await res.text(); } catch {}
+      const lowered = String(bodyText || '').toLowerCase();
+      const status = Number(res.status) || 0;
+      if (status === 401 || status === 403) {
+        throw new Error('API Key 无效或无权访问该模型 (401/403)');
+      }
+      if (status === 429) {
+        throw new Error('请求过于频繁或额度不足，请稍后重试 (429)');
+      }
+      if (status >= 500) {
+        throw new Error('模型服务暂时不可用，请稍后重试');
+      }
+      if (/modelnotopen|model_not_open|model\s+not\s+open|未开通/.test(lowered)) {
+        throw new Error('模型未开通，请在 AI 配置中更换模型后重试');
+      }
+      // 400/404 及其他未知非 2xx：安全地提示配置/模型问题，不回显原始报文。
+      throw new Error('模型或 AI 配置有误，请在 AI 配置中检查后重试');
     }
     return;
   }

@@ -14,7 +14,8 @@ COPY --from=deps /app/node_modules ./node_modules
 COPY . .
 ENV NEXT_TELEMETRY_DISABLED=1
 ENV BUILD_STANDALONE=true
-RUN pnpm build
+# Next 16's webpack path is the qualified release build for this source tree.
+RUN pnpm test:local-font-offline && pnpm exec next build --webpack && pnpm verify:local-font-build
 
 # --- runner: minimal production image ---
 FROM node:22-alpine AS runner
