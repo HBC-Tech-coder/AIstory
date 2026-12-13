@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, ubuntu-24.04]
+        os: [macos-26, macos-15-intel, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 7
     defaults:
@@ -25,6 +25,7 @@ jobs:
         run: |
           uname -smr
           python3 --version
+          python3 -B tests/test_user_lock.py -v
           python3 -B -c "import pathlib,hashlib; [print(p.name,hashlib.sha256(p.read_bytes()).hexdigest()) for p in sorted(pathlib.Path('scripts').glob('*.py'))]"
       - name: Keychain across processes
         if: runner.os == 'macOS'
